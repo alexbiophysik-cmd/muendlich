@@ -11,6 +11,12 @@ mit Klassen, Bewertungszeiträumen, Kalender-Erinnerungen und Notenerfassung (1�
 
 Die App funktioniert danach auch offline. Regelmäßig über „Sicherung speichern“ ein Backup anlegen.
 
+## Entstehung
+Entwickelt von Alexander Grill mit Unterstützung von Claude (KI-Assistent von Anthropic).
+Idee, Anforderungen und Gestaltungsentscheidungen stammen von Alexander Grill; der Programmcode wurde
+überwiegend von Claude geschrieben und von Alexander Grill geprüft und getestet. Die einzelnen Änderungen
+sind in der Versionsgeschichte mit „Co-Authored-By: Claude“ gekennzeichnet.
+
 ## Lizenz
 Copyright © 2026 Alexander Grill
 

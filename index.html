@@ -103,6 +103,9 @@ dialog h3{margin:0 0 14px;font-size:20px}
 #toast button{background:#33406e;color:#fff;border:0;min-height:38px}
 .empty{text-align:center;padding:40px 16px}
 .err{color:var(--m2);font-weight:600;margin:8px 0 0}
+.err:empty{display:none}
+.hbtn{background:rgba(255,255,255,.14);color:#fff;border:0;min-height:40px;font:600 15px/1 inherit;padding:8px 14px}
+.lockbox{max-width:380px;margin:40px auto;text-align:center}
 .cblock{margin-bottom:14px;padding:12px 16px 4px}
 .chead{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding-bottom:8px;border-bottom:2px solid var(--line)}
 .chead h3{margin:0;font-size:20px}
@@ -122,7 +125,7 @@ footer{max-width:1100px;margin:0 auto;padding:0 16px 40px;display:flex;gap:10px;
 <input type="file" id="fileIn" accept=".json,application/json" hidden>
 <script>
 {
-const APP_VERSION = '5 (Warnung ohne Zeitraum)';
+const APP_VERSION = '6 (Kürzel & PIN)';
 const KEY = 'muendlich-v1';
 const VALS = [
   {v:2, s:'++', c:'v2', col:'var(--p2)'},
@@ -141,19 +144,96 @@ const SCALES = {
 const SCALE_NAME = {'1-6':'Noten 1–6', '0-15':'Punkte 0–15'};
 
 // ---------- Daten ----------
-let db = load();
-function load() {
-  try { const d = JSON.parse(localStorage.getItem(KEY)); if (d && d.classes) return fix(d); } catch (e) {}
-  return {classes: [], entries: [], grades: {}};
-}
+const empty = () => ({classes: [], entries: [], grades: {}});
+const readStore = () => { try { return JSON.parse(localStorage.getItem(KEY)); } catch (e) { return null; } };
+let migrated = 0;            // Anzahl der beim Laden in Kürzel umgewandelten Namen
+let cryptoKey = null, pinSalt = null, locked = false;
+let db = empty();
 function fix(d) { d.entries ||= []; d.grades ||= {}; d.classes.forEach(c => { c.students ||= []; c.periods ||= []; c.scale ||= '1-6';
+    pseudonymize(c);
     c.periods.forEach(p => { p.weekdays = (p.weekdays || []).filter(x => x >= 1 && x <= 5); });
     if (!Array.isArray(c.days) || !c.days.length) { const u = [...new Set(c.periods.flatMap(p => p.weekdays))].sort(); c.days = u.length ? u : [1, 2, 3, 4, 5]; } }); return d; }
+// ---------- Verschlüsselung (nur mit PIN) ----------
+// PIN → Schlüssel über PBKDF2 (SHA-256, 310 000 Runden), Daten mit AES-GCM 256 Bit verschlüsselt.
+const b64 = buf => { const a = new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
+async function deriveKey(pin, salt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256'}, base, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
+}
+async function encryptStr(str, key, salt) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name: 'AES-GCM', iv}, key, new TextEncoder().encode(str));
+  return {enc: 1, kdf: 'PBKDF2-SHA256-310000/AES-GCM-256', salt: b64(salt), iv: b64(iv), ct: b64(ct)};
+}
+async function decryptStr(env, key) {
+  return new TextDecoder().decode(await crypto.subtle.decrypt({name: 'AES-GCM', iv: unb64(env.iv)}, key, unb64(env.ct)));
+}
+let saveChain = Promise.resolve();
 function save() {
-  try { localStorage.setItem(KEY, JSON.stringify(db)); }
-  catch (e) { toast('Speichern fehlgeschlagen – bitte Sicherung exportieren!'); }
+  if (locked) return;
+  const json = JSON.stringify(db), key = cryptoKey, salt = pinSalt;
+  saveChain = saveChain.then(async () => {
+    localStorage.setItem(KEY, key ? JSON.stringify(await encryptStr(json, key, salt)) : json);
+  }).catch(() => toast('Speichern fehlgeschlagen – bitte Sicherung exportieren!'));
+  return saveChain;
 }
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+// ---------- Kürzel statt Namen ----------
+// Aus „3 Adama Riese“, „Riese, Adama“ oder „3AdRi“ wird „3AdRi“: Nummer + 2 Buchstaben Vorname + 2 Buchstaben Nachname.
+// Der volle Name wird nie gespeichert.
+const two = w => { const l = [...(w || '').replace(/[^A-Za-zÀ-ÖØ-öø-ÿĀ-ž]/g, '')].slice(0, 2).join(''); return l ? l[0].toUpperCase() + l.slice(1).toLowerCase() : ''; };
+function toCode(line, autoNr) {
+  let s = String(line).replace(/\t+/g, ' ').trim(); if (!s) return null;
+  let nr = autoNr;
+  const m = s.match(/^(\d{1,3})\s*[.):]?\s*(.*)$/);
+  if (m) { nr = +m[1]; s = m[2].trim(); }
+  if (!s || !nr) return null;
+  if (/^[A-ZÄÖÜ][a-zäöüß]?[A-ZÄÖÜ][a-zäöüß]?$/.test(s)) return {nr, name: nr + s};
+  let first, last;
+  if (s.includes(',')) { const [l, f] = s.split(',').map(x => x.trim()); last = l; first = f || ''; }
+  else { const w = s.split(/\s+/); first = w[0]; last = w.length > 1 ? w[w.length - 1] : ''; }
+  first = (first.split(/[\s-]+/)[0]) || '';
+  last = (last.split(/\s+/).pop()) || '';
+  return {nr, name: nr + two(first) + two(last)};
+}
+const isCode = st => Number.isInteger(st.nr) && /^\d+[A-ZÄÖÜ][a-zäöüß]?([A-ZÄÖÜ][a-zäöüß]?)?$/.test(st.name) && st.name.startsWith(String(st.nr));
+// alte Daten: volle Namen in Kürzel umwandeln (Nummerierung alphabetisch nach Nachname)
+function pseudonymize(c) {
+  const todo = c.students.filter(st => !isCode(st));
+  if (!todo.length) return;
+  const lastOf = n => { n = n.replace(/^\d+\s*[.):]?\s*/, ''); return n.includes(',') ? n.split(',')[0].trim() : n.trim().split(/\s+/).pop(); };
+  todo.sort((a, b) => lastOf(a.name).localeCompare(lastOf(b.name), 'de') || a.name.localeCompare(b.name, 'de'));
+  const used = new Set(c.students.filter(isCode).map(st => st.nr));
+  let next = 1;
+  todo.forEach(st => {
+    const pre = st.name.match(/^(\d{1,3})/);
+    let nr = pre && !used.has(+pre[1]) ? +pre[1] : 0;
+    if (!nr) { while (used.has(next)) next++; nr = next; }
+    used.add(nr);
+    const r = toCode(st.name.replace(/^\d+\s*[.):]?\s*/, ''), nr);
+    st.nr = nr; st.name = r ? r.name : String(nr);
+    migrated++;
+  });
+}
+function addStudents(c, text) {
+  const used = new Set(c.students.map(st => st.nr));
+  let next = Math.max(0, ...c.students.map(st => st.nr || 0)) + 1;
+  const res = {added: [], dup: []};
+  String(text).split(/[\n\r]+/).forEach(line => {
+    const r = toCode(line, next); if (!r) return;
+    if (used.has(r.nr)) { res.dup.push(r.nr); return; }
+    used.add(r.nr); c.students.push({id: uid(), nr: r.nr, name: r.name}); res.added.push(r.name);
+    next = Math.max(next, r.nr + 1);
+  });
+  return res;
+}
+function previewCodes(c, text) {
+  const tmp = {students: c ? c.students.map(st => ({...st})) : []};
+  const r = addStudents(tmp, text);
+  return (r.added.length ? 'Wird gespeichert als: ' + r.added.join(', ') : '') + (r.dup.length ? ` · Nummer ${r.dup.join(', ')} gibt es schon` : '');
+}
+const byNr = (a, b) => (a.nr || 0) - (b.nr || 0) || a.name.localeCompare(b.name, 'de');
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
 // ---------- Hilfen ----------
@@ -195,7 +275,7 @@ const gradeKey = (p, st) => p.id + '|' + st.id;
 const hasSel = p => !!p && Array.isArray(p.students);
 const periodStudents = (c, p) => hasSel(p) ? c.students.filter(st => p.students.includes(st.id)) : c.students;
 // Schüler*innen, die in keinem Zeitraum vorkommen (ein Zeitraum für die ganze Klasse deckt alle ab)
-const withoutPeriod = c => c.periods.some(p => !hasSel(p)) ? [] : c.students.filter(st => !c.periods.some(p => p.students.includes(st.id))).sort(byName);
+const withoutPeriod = c => c.periods.some(p => !hasSel(p)) ? [] : c.students.filter(st => !c.periods.some(p => p.students.includes(st.id))).sort(byNr);
 const activePeriods = (c, s) => c.periods.filter(p => p.start <= s && s <= p.end);
 const selLabel = (c, p) => hasSel(p) ? `${periodStudents(c, p).length} von ${c.students.length} Schüler*innen` : 'ganze Klasse';
 const dayPicker = (name, sel, days = [1, 2, 3, 4, 5]) => `<div class="wd">${days.map(d => `<label><input type="checkbox" name="${name}" value="${d}" ${sel.includes(d) ? 'checked' : ''}><span>${WD[d]}</span></label>`).join('')}</div>`;
@@ -208,6 +288,7 @@ let lastHome = 'erfassen';
 let tmpDate = today();
 function go(h) { location.hash = h; }
 function route() {
+  if (locked) { showLock(); return; }
   const [, k, id, tab] = location.hash.split('/');
   if (k === 'k' && cls(id)) view = {page: 'class', id, tab: ['uebersicht', 'zeitraeume', 'klasse'].includes(tab) ? tab : 'uebersicht'};
   else { view = {page: 'home', tab: k === 'klassen' ? 'klassen' : 'erfassen'}; lastHome = view.tab; }
@@ -217,7 +298,7 @@ addEventListener('hashchange', route);
 
 // ---------- Rendering ----------
 const $ = s => document.querySelector(s);
-function render() { if (view.page === 'class') renderClass(); else renderHome(); }
+function render() { if (locked) return showLock(); if (view.page === 'class') renderClass(); else renderHome(); }
 
 function tasksFor(s) {
   const out = [];
@@ -231,12 +312,12 @@ function tasksFor(s) {
 }
 
 function renderHome() {
-  $('#hrow').innerHTML = `<h1>Mündlich <small>Notenhelfer</small></h1>`;
-  $('#foot').innerHTML = `<button class="btn ghost" data-a="backup">Sicherung speichern</button><button class="btn ghost" data-a="restore">Sicherung laden</button><span class="muted" style="margin-left:auto;align-self:center;font-size:14px">Version ${APP_VERSION}</span>`;
+  $('#hrow').innerHTML = `<h1>Mündlich <small>Notenhelfer</small></h1>${lockBtn()}`;
+  $('#foot').innerHTML = `<button class="btn ghost" data-a="backup">Sicherung speichern</button><button class="btn ghost" data-a="restore">Sicherung laden</button>${pinButtons()}<span class="muted" style="margin-left:auto;align-self:center;font-size:14px">Version ${APP_VERSION}</span>`;
   if (!db.classes.length) {
     $('#tabs').innerHTML = '';
     $('#app').innerHTML = `<div class="card empty"><h2>Willkommen!</h2>
-      <p class="muted">Lege deine erste Klasse an, trage Namen und Unterrichtstage ein und bestimme einen Bewertungszeitraum.<br>Alle Daten bleiben nur auf diesem Gerät.</p>
+      <p class="muted">Lege deine erste Klasse an, trage Schüler*innen (als Kürzel) und Unterrichtstage ein und bestimme einen Bewertungszeitraum.<br>Alle Daten bleiben nur auf diesem Gerät. Tipp: Richte unten eine PIN ein – dann wird alles verschlüsselt.</p>
       <div class="row" style="justify-content:center;max-width:460px;margin:20px auto 0">
       <button class="btn pri" data-a="newclass">Neue Klasse</button><button class="btn" data-a="demo">Beispielklasse ausprobieren</button></div></div>`;
     return;
@@ -307,7 +388,7 @@ function classBlock(c, s) {
   const focusAll = !act.length || act.some(x => !hasSel(x));
   const focus = new Set(act.flatMap(x => hasSel(x) ? x.students : []));
   const open = showAll.has(c.id);
-  let list = [...c.students].sort(byName);
+  let list = [...c.students].sort(byNr);
   const extra = focusAll ? 0 : list.filter(st => !focus.has(st.id)).length;
   if (!focusAll && !open) list = list.filter(st => focus.has(st.id) || ents.some(e => e.studentId === st.id));
   const info = act.length ? act.map(p => `${esc(p.name)}: ${esc(selLabel(c, p))}`).join(' · ') : 'kein laufender Bewertungszeitraum';
@@ -324,7 +405,7 @@ function classBlock(c, s) {
 let overviewPeriod = null;
 function renderClass() {
   const c = cls(view.id);
-  $('#hrow').innerHTML = `<button class="back" aria-label="Zurück" data-a="home">‹</button><h1>${esc(c.name)} <small>${esc(c.subject || '')}</small></h1>`;
+  $('#hrow').innerHTML = `<button class="back" aria-label="Zurück" data-a="home">‹</button><h1>${esc(c.name)} <small>${esc(c.subject || '')}</small></h1>${lockBtn()}`;
   const tabs = [['uebersicht', 'Übersicht & Noten'], ['zeitraeume', 'Zeiträume'], ['klasse', 'Klasse']];
   $('#tabs').innerHTML = tabs.map(([k, l]) => `<button class="${view.tab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('');
   $('#tabs').querySelectorAll('button').forEach(b => b.onclick = () => go(`#/k/${c.id}/${b.dataset.tab}`));
@@ -340,7 +421,7 @@ function entryDialog(c, e) {
   const st = c.students.find(s => s.id === e.studentId);
   dialog(`<h3>${esc(st ? st.name : '')} · ${esc(fmt(e.date))}</h3>
     <div class="vals" style="margin-bottom:14px">${VALS.map(x => `<label style="flex:1"><input type="radio" name="value" value="${x.v}" ${x.v === e.value ? 'checked' : ''} hidden><span class="v ${x.c}" style="display:flex;align-items:center;justify-content:center;width:100%;opacity:${x.v === e.value ? 1 : .35};cursor:pointer">${x.s}</span></label>`).join('')}</div>
-    <label class="f"><span>Notiz (optional)</span><input name="note" value="${esc(e.note)}" placeholder="z. B. gute Idee zur Gleichung" autocomplete="off"></label>
+    <label class="f"><span>Notiz (optional)</span><input name="note" value="${esc(e.note)}" placeholder="z. B. gute Idee zur Gleichung" autocomplete="off"><span class="muted" style="font-size:13px;margin-top:4px">Bitte keine Namen oder sensiblen Angaben (z. B. Gesundheit, Familie) in Notizen.</span></label>
     <label class="f"><span>Datum</span><input type="date" name="date" value="${e.date}" required></label>
     <div class="acts"><button type="button" class="btn danger" data-x="del" style="margin-right:auto">Löschen</button><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
   f => { const nd = f.date.value || e.date; if (!teaches(c, nd)) return `${WDL[parse(nd).getDay()]}s unterrichtest du ${c.name} nicht – bitte einen Unterrichtstag wählen (${daysText(c.days)}).`;
@@ -363,7 +444,7 @@ function tabUebersicht(c) {
   app.innerHTML = `<div class="toolbar"><select id="per" style="width:auto" aria-label="Zeitraum">${ps.map(x => `<option value="${esc(x.id)}" ${x.id === p.id ? 'selected' : ''}>${esc(x.name)} (${esc(fmt(x.start, {day:'numeric', month:'numeric'}))}–${esc(fmt(x.end, {day:'numeric', month:'numeric', year:'2-digit'}))})</option>`).join('')}</select>
     <span class="muted">${done} von ${ps_.length} Noten eingetragen${hasSel(p) ? ' · nur Ausgewählte (' + selLabel(c, p) + ')' : ''}</span><span style="flex:1"></span><button class="btn" id="csv">Als Tabelle exportieren</button></div>
     <div class="card" style="padding:4px 12px;overflow-x:auto"><table><thead><tr><th>Name</th>${VALS.map(x => `<th class="n">${x.s}</th>`).join('')}<th class="n">Σ</th><th class="n">${c.scale === '1-6' ? 'Note' : 'Punkte'}</th></tr></thead>
-    <tbody>${[...ps_].sort(byName).map(st => {
+    <tbody>${[...ps_].sort(byNr).map(st => {
       const se = ents.filter(e => e.studentId === st.id);
       const g = db.grades[gradeKey(p, st)] || '';
       return `<tr><td><a href="#" data-st="${esc(st.id)}" style="color:inherit;font-weight:600">${esc(st.name)}</a></td>
@@ -380,7 +461,7 @@ function tabUebersicht(c) {
   });
   $('#csv').onclick = () => {
     const rows = [['Name', ...VALS.map(x => x.s), 'Summe', c.scale === '1-6' ? 'Note' : 'Punkte', 'Notizen']];
-    [...ps_].sort(byName).forEach(st => {
+    [...ps_].sort(byNr).forEach(st => {
       const se = ents.filter(e => e.studentId === st.id).sort((a, b) => a.date.localeCompare(b.date));
       rows.push([st.name, ...VALS.map(x => se.filter(e => e.value === x.v).length), se.length, db.grades[gradeKey(p, st)] || '',
         se.filter(e => e.note).map(e => `${fmt(e.date, {day:'numeric', month:'numeric'})} ${VAL[e.value].s} ${e.note}`).join(' | ')]);
@@ -413,7 +494,7 @@ function tabZeitraeume(c) {
       return `<div class="card" style="margin-bottom:12px"><div class="row" style="align-items:flex-start"><div style="flex:3 1 260px">
         <h3 style="margin:0 0 4px">${esc(p.name)}</h3>
         <div>${esc(fmt(p.start, {day:'numeric', month:'long', year:'numeric'}))} – ${esc(fmt(p.end, {day:'numeric', month:'long', year:'numeric'}))}</div>
-        <div>${hasSel(p) ? `<b>Bewertet:</b> ${periodStudents(c, p).sort(byName).map(st => esc(st.name)).join(', ')}` : 'Bewertet: ganze Klasse'}</div>
+        <div>${hasSel(p) ? `<b>Bewertet:</b> ${periodStudents(c, p).sort(byNr).map(st => esc(st.name)).join(', ')}` : 'Bewertet: ganze Klasse'}</div>
         <div class="muted">Erinnerungen: ${remDays(c, p).length ? daysText(remDays(c, p)) : 'keine'}${(p.interval || 1) > 1 ? ', alle ' + p.interval + ' Wochen' : ''} um ${esc(p.time)} Uhr · ${days.length} Termine${next ? ' · nächster: ' + esc(fmt(next)) : ''}</div></div>
         <div class="row" style="flex:2 1 260px;justify-content:flex-end"><button class="btn" data-ics="${esc(p.id)}">Erinnerungen in Kalender</button><button class="btn ghost" data-ep="${esc(p.id)}">Bearbeiten</button></div></div></div>`;
     }).join('') : `<div class="card empty"><p class="muted">Ein Bewertungszeitraum ist z. B. ein Halbjahr, ein Quartal oder ein paar Wochen für eine kleine Gruppe. Du legst fest, wer bewertet wird und an welchen Tagen dich der Kalender erinnert.</p></div>`}
@@ -447,7 +528,7 @@ function periodDialog(c, p, preset) {
       <div class="row" style="margin-bottom:8px"><b id="selcnt" style="flex:1 1 120px"></b>
         <button type="button" class="btn ghost" data-pick="none" style="flex:none">Keine</button>
         <button type="button" class="btn ghost" data-pick="new" style="flex:none" ${others.length ? '' : 'hidden'}>Noch nicht dran</button></div>
-      <div class="pick">${[...c.students].sort(byName).map(st => { const n = timesPicked(st); return `<label><input type="checkbox" name="st" value="${esc(st.id)}" ${chosen.has(st.id) ? 'checked' : ''}><span>${esc(st.name)}</span><span class="muted" style="margin-left:auto;font-size:14px">${n ? 'schon ' + n + '× dran' : others.length ? 'noch nicht dran' : ''}</span></label>`; }).join('') || '<p class="muted">Noch keine Schüler*innen in der Klasse.</p>'}</div>
+      <div class="pick">${[...c.students].sort(byNr).map(st => { const n = timesPicked(st); return `<label><input type="checkbox" name="st" value="${esc(st.id)}" ${chosen.has(st.id) ? 'checked' : ''}><span>${esc(st.name)}</span><span class="muted" style="margin-left:auto;font-size:14px">${n ? 'schon ' + n + '× dran' : others.length ? 'noch nicht dran' : ''}</span></label>`; }).join('') || '<p class="muted">Noch keine Schüler*innen in der Klasse.</p>'}</div>
     </div>
     <div class="acts">${isNew ? '' : '<button type="button" class="btn danger" data-x="del" style="margin-right:auto">Löschen</button>'}<button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
   f => {
@@ -514,15 +595,16 @@ function icsDialog(c, p) {
 
 // ----- Klasse -----
 function tabKlasse(c) {
-  const sts = [...c.students].sort(byName);
+  const sts = [...c.students].sort(byNr);
   $('#app').innerHTML = `<div class="card"><form id="cf"><div class="row">
     <label class="f"><span>Klasse</span><input name="name" value="${esc(c.name)}" required></label>
     <label class="f"><span>Fach</span><input name="subject" value="${esc(c.subject || '')}"></label>
     <label class="f"><span>Notensystem</span><select name="scale">${Object.keys(SCALES).map(k => `<option value="${k}" ${k === c.scale ? 'selected' : ''}>${SCALE_NAME[k]}</option>`).join('')}</select></label></div>
     <div class="f" style="margin:0"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Unterrichtstage – nur an diesen Tagen kann eingetragen werden</span>${dayPicker('days', c.days)}</div></form></div>
     <h2>Schüler*innen (${sts.length})</h2>
-    <div class="card"><div class="list">${sts.map(st => `<div><span>${esc(st.name)}</span><button class="btn ghost" data-ren="${esc(st.id)}">Umbenennen</button><button class="btn ghost danger" data-del="${esc(st.id)}">Entfernen</button></div>`).join('') || '<p class="muted">Noch niemand eingetragen.</p>'}</div>
-    <form id="addf" style="margin-top:14px"><label class="f"><span>Namen hinzufügen – einer pro Zeile (du kannst eine Liste aus Excel oder einer E-Mail einfügen)</span><textarea name="names" placeholder="Ada Lovelace&#10;Max Planck&#10;Marie Curie"></textarea></label>
+    <div class="card"><div class="list">${sts.map(st => `<div><span>${esc(st.name)}</span><button class="btn ghost" data-ren="${esc(st.id)}">Kürzel ändern</button><button class="btn ghost danger" data-del="${esc(st.id)}">Entfernen</button></div>`).join('') || '<p class="muted">Noch niemand eingetragen.</p>'}</div>
+    <form id="addf" style="margin-top:14px"><label class="f"><span>Hinzufügen – eine Person pro Zeile, in der Reihenfolge der Klassenliste. Du kannst Namen einfügen („Adama Riese“, „Riese, Adama“ oder „3 Adama Riese“); gespeichert wird nur das Kürzel (z. B. 3AdRi), nie der volle Name.</span><textarea name="names" placeholder="1 Adama Riese&#10;2 Max Planck&#10;3 Marie Curie"></textarea></label>
+    <p class="muted" id="prev" style="font-size:14px;margin:-4px 0 10px"></p>
     <button class="btn pri">Hinzufügen</button></form></div>
     <h2>Klasse löschen</h2><button class="btn danger" id="delc">Klasse mit allen Bemerkungen und Noten löschen</button>`;
   const cf = $('#cf');
@@ -538,16 +620,16 @@ function tabKlasse(c) {
   cf.onsubmit = e => e.preventDefault();
   $('#addf').onsubmit = e => {
     e.preventDefault();
-    const names = e.target.names.value.split(/[\n\r]+/).map(s => s.replace(/\t+/g, ' ').trim()).filter(Boolean);
-    const have = new Set(c.students.map(s => s.name.toLowerCase()));
-    const add = names.filter(n => !have.has(n.toLowerCase()) && have.add(n.toLowerCase()));
-    add.forEach(name => c.students.push({id: uid(), name}));
-    save(); render(); toast(`${add.length} hinzugefügt${names.length > add.length ? `, ${names.length - add.length} doppelt übersprungen` : ''}`);
+    const r = addStudents(c, e.target.names.value);
+    save(); render(); toast(`${r.added.length} hinzugefügt${r.dup.length ? ` · Nummer ${r.dup.join(', ')} gibt es schon – übersprungen` : ''}`);
   };
+  $('#addf').names.oninput = e => { $('#prev').textContent = previewCodes(c, e.target.value); };
   $('#app').querySelectorAll('[data-ren]').forEach(b => b.onclick = () => {
     const st = c.students.find(s => s.id === b.dataset.ren);
-    dialog(`<h3>Umbenennen</h3><label class="f"><span>Name</span><input name="n" value="${esc(st.name)}" required></label><div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
-      f => { st.name = f.n.value.trim() || st.name; save(); render(); });
+    dialog(`<h3>Kürzel ändern</h3><label class="f"><span>Nummer + Kürzel (z. B. 3AdRi) – oder Nummer + Name, wird umgewandelt</span><input name="n" value="${esc(st.name)}" required autocomplete="off"></label><div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
+      f => { const r = toCode(f.n.value, st.nr); if (!r) return 'Bitte Nummer und Kürzel eingeben, z. B. 3AdRi.';
+        if (c.students.some(x => x !== st && x.nr === r.nr)) return `Die Nummer ${r.nr} ist in dieser Klasse schon vergeben.`;
+        st.nr = r.nr; st.name = r.name; save(); render(); });
   });
   $('#app').querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
     const st = c.students.find(s => s.id === b.dataset.del);
@@ -565,25 +647,26 @@ function newClassDialog() {
     <div class="row"><label class="f"><span>Klasse</span><input name="name" placeholder="z. B. 7b" required></label><label class="f"><span>Fach</span><input name="subject" placeholder="z. B. Mathematik"></label></div>
     <label class="f"><span>Notensystem</span><select name="scale"><option value="1-6">Noten 1–6</option><option value="0-15">Punkte 0–15 (Oberstufe)</option></select></label>
     <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">An welchen Tagen unterrichtest du die Klasse?</span>${dayPicker('days', [])}</div>
-    <label class="f"><span>Schüler*innen – einer pro Zeile (kann auch später ergänzt werden)</span><textarea name="names"></textarea></label>
+    <label class="f"><span>Schüler*innen – eine Person pro Zeile, in der Reihenfolge der Klassenliste (kann auch später ergänzt werden). Gespeichert wird nur das Kürzel aus Nummer, 2 Buchstaben Vor- und 2 Buchstaben Nachname.</span><textarea name="names" placeholder="1 Adama Riese&#10;2 Max Planck"></textarea></label>
+    <p class="muted" id="prev" style="font-size:14px;margin:-4px 0 10px"></p>
     <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Anlegen</button></div>`,
   f => {
     const days = checkedDays(f, 'days');
     if (!days.length) return 'Bitte mindestens einen Unterrichtstag auswählen.';
-    const seen = new Set();
-    const c = {id: uid(), name: f.name.value.trim(), subject: f.subject.value.trim(), scale: f.scale.value, periods: [], days,
-      students: f.names.value.split(/[\n\r]+/).map(s => s.replace(/\t+/g, ' ').trim()).filter(n => n && !seen.has(n.toLowerCase()) && seen.add(n.toLowerCase())).map(name => ({id: uid(), name}))};
+    const c = {id: uid(), name: f.name.value.trim(), subject: f.subject.value.trim(), scale: f.scale.value, periods: [], days, students: []};
+    addStudents(c, f.names.value);
     db.classes.push(c); save(); go(`#/k/${c.id}/${c.students.length ? 'zeitraeume' : 'klasse'}`);
     if (c.students.length) setTimeout(() => periodDialog(c), 50);
-  });
+  }, {}, d => { d.querySelector('[name=names]').oninput = e => { d.querySelector('#prev').textContent = previewCodes(null, e.target.value); }; });
 }
 
 function demo() {
   const names = ['Aylin Demir','Ben Hoffmann','Clara Schulz','David Nowak','Emma Wagner','Finn Becker','Greta Wolf','Hamza Yilmaz','Ida Krüger','Jonas Richter','Lena Braun','Mia Schäfer'];
   const t = today();
   const days = [...new Set([1, 4, parse(t).getDay()])].filter(v => v >= 1 && v <= 5).sort();
-  const c = {id: uid(), name: 'Beispiel 7b', subject: 'Mathematik', scale: '1-6', days, students: names.map(name => ({id: uid(), name})),
+  const c = {id: uid(), name: 'Beispiel 7b', subject: 'Mathematik', scale: '1-6', days, students: [],
     periods: [{id: uid(), name: '1. Halbjahr', start: addDays(t, -60), end: addDays(t, 5), weekdays: [...days], interval: 1, time: '14:00'}]};
+  addStudents(c, names.join('\n'));
   db.classes.push(c);
   const notes = ['gute Idee', 'Tafelanschrieb erklärt', 'abgelenkt', 'Hausaufgabe vorgestellt', '', '', ''];
   for (let s = c.periods[0].start; s < t; s = addDays(s, 1)) if (isRemarkDay(c, c.periods[0], s))
@@ -593,19 +676,38 @@ function demo() {
 
 // ---------- Sicherung ----------
 function backup() {
-  dialog(`<h3>Sicherung speichern</h3><p>Die Daten liegen nur auf diesem Gerät. Speichere regelmäßig eine Sicherung, z. B. in der Dateien-App oder auf einem USB-Stick – so gehen sie auch bei einem Gerätewechsel nicht verloren.</p>
-    <p class="muted" style="font-size:14px">Die Datei enthält Namen und Bemerkungen deiner Schüler*innen. Bewahre sie so sicher auf, wie es deine Schule für Notenunterlagen vorschreibt.</p>
+  const content = async () => {
+    const json = JSON.stringify(db);
+    return JSON.stringify(cryptoKey ? {app: 'muendlich', version: 2, savedAt: new Date().toISOString(), ...(await encryptStr(json, cryptoKey, pinSalt))}
+      : {app: 'muendlich', version: 1, savedAt: new Date().toISOString(), ...db}, null, 1);
+  };
+  const fname = `Muendlich-Sicherung-${today()}.json`;
+  dialog(`<h3>Sicherung speichern</h3><p>Die Daten liegen nur auf diesem Gerät. Speichere regelmäßig eine Sicherung, z. B. in der Dateien-App („Auf meinem iPad“) oder auf einem USB-Stick – so gehen sie auch bei einem Gerätewechsel nicht verloren.</p>
+    ${cryptoKey ? '<p><b>Die Sicherung wird mit deiner aktuellen PIN verschlüsselt.</b> Zum Laden brauchst du diese PIN.</p>' : '<p class="hint warn">Ohne PIN ist die Sicherung unverschlüsselt (Kürzel, Bemerkungen, Notizen, Noten). Richte am besten zuerst eine PIN ein.</p>'}
     <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button type="button" class="btn" data-x="share">Teilen …</button><button class="btn pri">Datei speichern</button></div>`,
-  () => saveFile(`Muendlich-Sicherung-${today()}.json`, JSON.stringify({app: 'muendlich', version: 1, savedAt: new Date().toISOString(), ...db}, null, 1), 'application/json', false),
-  {share: () => saveFile(`Muendlich-Sicherung-${today()}.json`, JSON.stringify({app: 'muendlich', version: 1, savedAt: new Date().toISOString(), ...db}, null, 1), 'application/json', true)});
+  async () => { saveFile(fname, await content(), 'application/json', false); },
+  {share: async () => saveFile(fname, await content(), 'application/json', true)});
 }
 $('#fileIn').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
-    const d = JSON.parse(await f.text());
-    if (!d || !Array.isArray(d.classes) || !Array.isArray(d.entries)) throw 0;
-    confirmDlg(`Sicherung mit ${d.classes.length} Klasse(n) und ${d.entries.length} Bemerkungen laden? Die aktuellen Daten auf diesem Gerät werden ersetzt.`, () => {
-      db = fix({classes: d.classes, entries: d.entries, grades: d.grades || {}}); save(); go('#/'); render(); toast('Sicherung geladen'); });
+    const raw = JSON.parse(await f.text());
+    const apply = (d, key, salt) => {
+      if (!d || !Array.isArray(d.classes) || !Array.isArray(d.entries)) { toast('Diese Datei ist keine gültige Sicherung.'); return; }
+      confirmDlg(`Sicherung mit ${d.classes.length} Klasse(n) und ${d.entries.length} Bemerkungen laden? Die aktuellen Daten auf diesem Gerät werden ersetzt.`, () => {
+        migrated = 0; db = fix({classes: d.classes, entries: d.entries, grades: d.grades || {}});
+        if (key && !cryptoKey) { cryptoKey = key; pinSalt = salt; }   // verschlüsselte Sicherung: deren PIN gilt dann auch für die App
+        save(); go('#/'); render(); toast('Sicherung geladen' + (migrated ? ` – ${migrated} Namen in Kürzel umgewandelt` : ''));
+      });
+    };
+    if (raw && raw.enc) {
+      dialog(`<h3>Verschlüsselte Sicherung</h3><label class="f"><span>PIN, mit der die Sicherung gespeichert wurde</span><input name="pin" type="password" inputmode="numeric" autocomplete="off" required></label>
+        <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Entschlüsseln</button></div>`,
+      async fm => {
+        try { const salt = unb64(raw.salt), key = await deriveKey(fm.pin.value, salt); const d = JSON.parse(await decryptStr(raw, key)); setTimeout(() => apply(d, key, salt), 0); }
+        catch (e2) { return 'PIN falsch – die Sicherung konnte nicht entschlüsselt werden.'; }
+      });
+    } else apply(raw);
   } catch (err) { toast('Diese Datei ist keine gültige Sicherung.'); }
 };
 
@@ -621,15 +723,92 @@ async function saveFile(name, text, mime, share) {
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
 }
 
+// ---------- PIN ----------
+const LOCK_AFTER_MS = 60 * 1000;      // im Hintergrund länger als 1 Minute → gesperrt
+const IDLE_MS = 5 * 60 * 1000;        // 5 Minuten ohne Bedienung → gesperrt
+let fails = 0, waitUntil = 0, hiddenAt = 0, lastAct = Date.now();
+const pinOk = v => /^\d{6,12}$/.test(v);
+function lockNow() {
+  if (!cryptoKey) return;
+  saveChain.then(() => { locked = true; cryptoKey = null; db = empty(); route(); });
+}
+function showLock() {
+  const d = $('#dlg'); if (d.open) d.close();
+  $('#tabs').innerHTML = ''; $('#foot').innerHTML = '';
+  $('#hrow').innerHTML = `<h1>Mündlich <small>gesperrt</small></h1>`;
+  $('#app').innerHTML = `<div class="card lockbox"><h2>App gesperrt</h2><p class="muted">Gib deine PIN ein, um die Daten zu entschlüsseln.</p>
+    <form id="lf"><input id="pin" type="password" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="PIN" style="font-size:24px;text-align:center;letter-spacing:6px">
+    <p class="err" id="lerr"></p><button class="btn pri" style="width:100%;margin-top:6px">Entsperren</button></form>
+    <button class="btn ghost" id="forgot" style="margin-top:14px">PIN vergessen?</button></div>`;
+  const inp = $('#pin'); setTimeout(() => inp.focus(), 50);
+  $('#lf').onsubmit = async e => {
+    e.preventDefault();
+    if (Date.now() < waitUntil) { $('#lerr').textContent = `Zu viele Versuche – bitte ${Math.ceil((waitUntil - Date.now()) / 1000)} Sekunden warten.`; return; }
+    const env = readStore();
+    if (!env || !env.enc) { locked = false; route(); return; }
+    $('#lerr').textContent = 'Prüfe …';
+    try {
+      const salt = unb64(env.salt), key = await deriveKey(inp.value, salt);
+      const data = JSON.parse(await decryptStr(env, key));
+      cryptoKey = key; pinSalt = salt; locked = false; fails = 0; migrated = 0;
+      db = fix(data); if (migrated) save();
+      lastAct = Date.now(); route();
+      if (migrated) toast(`${migrated} Namen wurden in Kürzel umgewandelt.`);
+    } catch (err) {
+      fails++; inp.value = '';
+      if (fails >= 5) waitUntil = Date.now() + 30000 * (fails - 4);
+      $('#lerr').textContent = fails >= 5 ? `PIN falsch. Nächster Versuch in ${30 * (fails - 4)} Sekunden.` : 'PIN falsch.';
+    }
+  };
+  $('#forgot').onclick = () => dialog(`<h3>PIN vergessen</h3><p>Die Daten sind mit deiner PIN verschlüsselt. Ohne PIN kann sie niemand wiederherstellen – auch nicht die Entwickler*innen der App.</p>
+    <p>Du kannst alle Daten auf diesem Gerät löschen und danach eine Sicherung laden (dafür brauchst du die PIN, mit der die Sicherung gespeichert wurde).</p>
+    <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri" style="background:var(--m2);border-color:var(--m2)">Alle Daten löschen</button></div>`,
+    () => { localStorage.removeItem(KEY); locked = false; cryptoKey = null; pinSalt = null; db = empty(); route(); toast('Alle Daten gelöscht.'); });
+}
+async function checkPin(pin) {
+  const env = readStore();
+  if (!env || !env.enc) return false;
+  try { await decryptStr(env, await deriveKey(pin, unb64(env.salt))); return true; } catch (e) { return false; }
+}
+function pinDialog(mode) {
+  const cur = mode !== 'new';
+  dialog(`<h3>${mode === 'new' ? 'PIN einrichten' : mode === 'change' ? 'PIN ändern' : 'PIN entfernen'}</h3>
+    ${mode === 'new' ? '<p>Mit PIN werden alle Daten auf dem iPad <b>verschlüsselt</b> gespeichert. Die App sperrt sich nach 1 Minute im Hintergrund und nach 5 Minuten ohne Bedienung.</p><p class="hint warn"><b>Wichtig:</b> Wenn du die PIN vergisst, sind die Daten verloren. Notiere sie sicher.</p>' : ''}
+    ${mode === 'off' ? '<p class="hint warn">Ohne PIN werden die Daten unverschlüsselt gespeichert und die App sperrt sich nicht mehr.</p>' : ''}
+    ${cur ? '<label class="f"><span>Aktuelle PIN</span><input name="old" type="password" inputmode="numeric" autocomplete="off" required></label>' : ''}
+    ${mode !== 'off' ? `<label class="f"><span>${cur ? 'Neue PIN' : 'PIN'} (6–12 Ziffern)</span><input name="p1" type="password" inputmode="numeric" autocomplete="off" required></label>
+    <label class="f"><span>PIN wiederholen</span><input name="p2" type="password" inputmode="numeric" autocomplete="off" required></label>` : ''}
+    <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">${mode === 'off' ? 'PIN entfernen' : 'Speichern'}</button></div>`,
+  async f => {
+    if (cur && !(await checkPin(f.old.value))) return 'Die aktuelle PIN ist falsch.';
+    if (mode === 'off') { cryptoKey = null; pinSalt = null; await save(); render(); toast('PIN entfernt – Daten werden unverschlüsselt gespeichert.'); return; }
+    if (!pinOk(f.p1.value)) return 'Die PIN muss aus 6 bis 12 Ziffern bestehen.';
+    if (f.p1.value !== f.p2.value) return 'Die beiden PINs stimmen nicht überein.';
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    cryptoKey = await deriveKey(f.p1.value, salt); pinSalt = salt;
+    await save(); render(); toast(mode === 'new' ? 'PIN eingerichtet – Daten sind jetzt verschlüsselt.' : 'PIN geändert.');
+  });
+}
+const pinButtons = () => cryptoKey ? `<button class="btn ghost" data-a="pinchange">PIN ändern</button><button class="btn ghost" data-a="pinoff">PIN entfernen</button>`
+  : `<button class="btn ghost" data-a="pinnew" style="border-color:var(--m1)">PIN einrichten</button>`;
+const lockBtn = () => cryptoKey ? `<button class="hbtn" data-a="lock">Sperren</button>` : '';
+['pointerdown', 'keydown'].forEach(ev => addEventListener(ev, () => { lastAct = Date.now(); }, {passive: true}));
+setInterval(() => { if (cryptoKey && !locked && Date.now() - lastAct > IDLE_MS) lockNow(); }, 15000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (cryptoKey && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER_MS) lockNow();
+});
+
 // ---------- Dialoge & Meldungen ----------
 function dialog(html, onSubmit, extra = {}, after) {
   const d = $('#dlg');
   d.innerHTML = `<form method="dialog" novalidate>${html}</form>`;
   const f = d.querySelector('form');
-  f.onsubmit = ev => {
+  f.onsubmit = async ev => {
     ev.preventDefault();
     if (!f.checkValidity()) { f.reportValidity(); return; }
-    const r = onSubmit(f);
+    let r = onSubmit(f);
+    if (r && typeof r.then === 'function') { const b = f.querySelector('.btn.pri'); if (b) b.disabled = true; r = await r; if (b) b.disabled = false; }
     if (typeof r === 'string') { let er = f.querySelector('.err'); if (!er) { er = document.createElement('p'); er.className = 'err'; f.querySelector('.acts').before(er); } er.textContent = r; return; }
     d.close();
   };
@@ -657,6 +836,7 @@ document.addEventListener('click', e => {
     const k = a.dataset.a;
     if (k === 'home') go(lastHome === 'klassen' ? '#/klassen' : '#/'); else if (k === 'newclass') newClassDialog(); else if (k === 'demo') demo();
     else if (k === 'backup') backup(); else if (k === 'restore') $('#fileIn').click();
+    else if (k === 'lock') lockNow(); else if (k === 'pinnew') pinDialog('new'); else if (k === 'pinchange') pinDialog('change'); else if (k === 'pinoff') pinDialog('off');
   }
   const o = e.target.closest('[data-open]'); if (o) { overviewPeriod = null; go(`#/k/${o.dataset.open}/uebersicht`); }
 });
@@ -665,7 +845,11 @@ let lastDay = today();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && today() !== lastDay) { if (tmpDate === lastDay) tmpDate = today(); lastDay = today(); render(); } });
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+{ const st0 = readStore();   // gespeicherte Daten laden (verschlüsselt → Sperrbildschirm)
+  if (st0 && st0.enc) locked = true;
+  else if (st0 && st0.classes) db = fix(st0); }
 route();
+if (migrated && !locked) { save(); toast(`Datenschutz: ${migrated} Namen wurden in Kürzel umgewandelt (Nummer + 2 + 2 Buchstaben). Bitte Nummern unter „Klasse“ prüfen.`); }
 }
 </script>
 </body>

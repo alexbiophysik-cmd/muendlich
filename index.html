@@ -92,6 +92,11 @@ dialog h3{margin:0 0 14px;font-size:20px}
 .wd label{display:flex;align-items:center;justify-content:center;min-width:52px;min-height:44px;border:1px solid var(--line);border-radius:10px;cursor:pointer;font-weight:600}
 .wd input{position:absolute;opacity:0;width:1px;height:1px}
 .wd input:checked+span{color:#fff}
+.pick{max-height:320px;overflow-y:auto;border:1px solid var(--line);border-radius:10px}
+.pick label{display:flex;gap:12px;align-items:center;min-height:48px;padding:6px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+.pick label:last-child{border-bottom:0}
+.pick input{width:22px;height:22px;min-height:0;flex:none;accent-color:#1d2a5c}
+.pick label:has(input:checked){background:var(--soft)}
 .wd label:has(input:checked){background:var(--brandbg);border-color:var(--brandbg);color:#fff}
 #toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(150%);background:#1b2233;color:#fff;border-radius:12px;padding:8px 8px 8px 16px;display:flex;gap:12px;align-items:center;transition:transform .2s;z-index:20;max-width:92vw}
 #toast.on{transform:translateX(-50%)}
@@ -168,6 +173,11 @@ function currentPeriod(c, s = today()) {
 }
 const entriesOf = (c, from, to) => db.entries.filter(e => e.classId === c.id && (!from || e.date >= from) && (!to || e.date <= to));
 const gradeKey = (p, st) => p.id + '|' + st.id;
+// p.students: null/fehlend = ganze Klasse, sonst Liste ausgewählter IDs
+const hasSel = p => !!p && Array.isArray(p.students);
+const periodStudents = (c, p) => hasSel(p) ? c.students.filter(st => p.students.includes(st.id)) : c.students;
+const activePeriods = (c, s) => c.periods.filter(p => p.start <= s && s <= p.end);
+const selLabel = (c, p) => hasSel(p) ? `${periodStudents(c, p).length} von ${c.students.length} Schüler*innen` : 'ganze Klasse';
 
 // ---------- Navigation ----------
 let view = {page: 'home'};
@@ -193,10 +203,10 @@ function tasksFor(s) {
   db.classes.forEach(c => c.periods.forEach(p => {
     if (isRemarkDay(p, s)) {
       const n = entriesOf(c, s, s).length;
-      out.push({c, p, kind: 'rem', t: `${c.name}${c.subject ? ' · ' + c.subject : ''}: Bemerkungen eintragen`, d: n ? `${n} heute eingetragen` : 'heute ist ein Bemerkungstag'});
+      out.push({c, p, kind: 'rem', t: `${c.name}${c.subject ? ' · ' + c.subject : ''}: Bemerkungen eintragen`, d: (n ? `${n} heute eingetragen` : 'heute ist ein Bemerkungstag') + (hasSel(p) ? ` · ${p.name}: ${selLabel(c, p)}` : '')});
     }
     const left = daysBetween(s, p.end);
-    const missing = c.students.filter(st => !db.grades[gradeKey(p, st)]).length;
+    const missing = periodStudents(c, p).filter(st => !db.grades[gradeKey(p, st)]).length;
     if (missing && left <= 7 && left >= -30) out.push({c, p, kind: 'grade', t: `${c.name}${c.subject ? ' · ' + c.subject : ''}: Noten erstellen (${p.name})`,
       d: (left > 0 ? `Zeitraum endet in ${left} Tag${left === 1 ? '' : 'en'}` : left === 0 ? 'Zeitraum endet heute' : `Zeitraum seit ${-left} Tag${left === -1 ? '' : 'en'} beendet`) + ` · ${missing} offen`});
   }));
@@ -242,6 +252,7 @@ function renderHome() {
 }
 
 let overviewPeriod = null;
+let showAll = false;
 function renderClass() {
   const c = cls(view.id);
   $('#hrow').innerHTML = `<button class="back" aria-label="Zurück" data-a="home">‹</button><h1>${esc(c.name)} <small>${esc(c.subject || '')}</small></h1>`;
@@ -262,14 +273,25 @@ function tabErfassen(c) {
   else if (p && isRemarkDay(p, tmpDate)) hint = `<div class="hint">Bemerkungstag im Zeitraum „${esc(p.name)}“.</div>`;
   else if (p && (tmpDate < p.start || tmpDate > p.end)) hint = `<div class="hint warn">Dieses Datum liegt in keinem Bewertungszeitraum.</div>`;
   const ents = entriesOf(c, tmpDate, tmpDate);
+  const act = activePeriods(c, tmpDate);
+  const focusAll = !act.length || act.some(x => !hasSel(x));
+  const focus = new Set(act.flatMap(x => hasSel(x) ? x.students : []));
+  let list = [...c.students].sort(byName);
+  if (!focusAll) {
+    const extra = list.filter(st => !focus.has(st.id)).length;
+    hint += `<div class="hint row" style="justify-content:space-between"><span style="flex:1 1 240px">Bewertet ${act.length > 1 ? 'in den Zeiträumen ' + act.map(x => '„' + esc(x.name) + '“').join(', ') : 'im Zeitraum „' + esc(act[0].name) + '“'}: <b>${focus.size}</b> Schüler*innen</span>
+      <button class="btn" id="showall" style="flex:none">${showAll ? 'Nur Ausgewählte zeigen' : `Alle anzeigen (+${extra})`}</button></div>`;
+    if (!showAll) list = list.filter(st => focus.has(st.id) || ents.some(e => e.studentId === st.id));
+  }
   app.innerHTML = `<div class="toolbar"><button class="btn" data-d="-1" aria-label="Tag zurück">‹</button>
     <input type="date" id="dt" value="${tmpDate}" aria-label="Datum"><button class="btn" data-d="1" aria-label="Tag vor">›</button>
     ${tmpDate !== today() ? `<button class="btn ghost" data-d="0">Heute</button>` : ''}
     <span class="muted">${esc(fmtLong(tmpDate))} · ${ents.length} Bemerkung${ents.length === 1 ? '' : 'en'}</span></div>${hint}
-    <div class="card" style="padding:4px 12px">${[...c.students].sort(byName).map(st => `
-      <div class="st" data-st="${esc(st.id)}"><span class="nm" title="Verlauf anzeigen">${esc(st.name)}</span>
+    <div class="card" style="padding:4px 12px">${list.map(st => `
+      <div class="st" data-st="${esc(st.id)}"><span class="nm" title="Verlauf anzeigen">${esc(st.name)}${!focusAll && !focus.has(st.id) ? ' <span class="muted" style="font-weight:400;font-size:14px">· nicht ausgewählt</span>' : ''}</span>
         <div class="vals">${VALS.map(x => `<button class="v ${x.c}" data-v="${x.v}" aria-label="${esc(st.name)} ${x.s}">${x.s}</button>`).join('')}</div>
         <div class="chips">${ents.filter(e => e.studentId === st.id).map(chip).join('')}</div></div>`).join('')}</div>`;
+  const sa = $('#showall'); if (sa) sa.onclick = () => { showAll = !showAll; render(); };
   $('#dt').onchange = e => { if (e.target.value) { tmpDate = e.target.value; render(); } };
   app.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { const d = +b.dataset.d; tmpDate = d ? addDays(tmpDate, d) : today(); render(); });
   app.querySelectorAll('.st').forEach(row => {
@@ -310,11 +332,12 @@ function tabUebersicht(c) {
   overviewPeriod = p.id;
   const ents = entriesOf(c, p.start, p.end);
   const opts = SCALES[c.scale];
-  const done = c.students.filter(st => db.grades[gradeKey(p, st)]).length;
+  const ps_ = periodStudents(c, p);
+  const done = ps_.filter(st => db.grades[gradeKey(p, st)]).length;
   app.innerHTML = `<div class="toolbar"><select id="per" style="width:auto" aria-label="Zeitraum">${ps.map(x => `<option value="${esc(x.id)}" ${x.id === p.id ? 'selected' : ''}>${esc(x.name)} (${esc(fmt(x.start, {day:'numeric', month:'numeric'}))}–${esc(fmt(x.end, {day:'numeric', month:'numeric', year:'2-digit'}))})</option>`).join('')}</select>
-    <span class="muted">${done} von ${c.students.length} Noten eingetragen</span><span style="flex:1"></span><button class="btn" id="csv">Als Tabelle exportieren</button></div>
+    <span class="muted">${done} von ${ps_.length} Noten eingetragen${hasSel(p) ? ' · nur Ausgewählte (' + selLabel(c, p) + ')' : ''}</span><span style="flex:1"></span><button class="btn" id="csv">Als Tabelle exportieren</button></div>
     <div class="card" style="padding:4px 12px;overflow-x:auto"><table><thead><tr><th>Name</th>${VALS.map(x => `<th class="n">${x.s}</th>`).join('')}<th class="n">Σ</th><th class="n">${c.scale === '1-6' ? 'Note' : 'Punkte'}</th></tr></thead>
-    <tbody>${[...c.students].sort(byName).map(st => {
+    <tbody>${[...ps_].sort(byName).map(st => {
       const se = ents.filter(e => e.studentId === st.id);
       const g = db.grades[gradeKey(p, st)] || '';
       return `<tr><td><a href="#" data-st="${esc(st.id)}" style="color:inherit;font-weight:600">${esc(st.name)}</a></td>
@@ -327,11 +350,11 @@ function tabUebersicht(c) {
   app.querySelectorAll('[data-st]').forEach(a => a.onclick = ev => { ev.preventDefault(); studentDialog(c, c.students.find(s => s.id === a.dataset.st), p); });
   app.querySelectorAll('[data-g]').forEach(s => s.onchange = () => {
     const k = p.id + '|' + s.dataset.g; if (s.value) db.grades[k] = s.value; else delete db.grades[k]; save();
-    const n = c.students.filter(st => db.grades[gradeKey(p, st)]).length; app.querySelector('.toolbar .muted').textContent = `${n} von ${c.students.length} Noten eingetragen`;
+    const n = ps_.filter(st => db.grades[gradeKey(p, st)]).length; app.querySelector('.toolbar .muted').textContent = `${n} von ${ps_.length} Noten eingetragen` + (hasSel(p) ? ` · nur Ausgewählte (${selLabel(c, p)})` : '');
   });
   $('#csv').onclick = () => {
     const rows = [['Name', ...VALS.map(x => x.s), 'Summe', c.scale === '1-6' ? 'Note' : 'Punkte', 'Notizen']];
-    [...c.students].sort(byName).forEach(st => {
+    [...ps_].sort(byName).forEach(st => {
       const se = ents.filter(e => e.studentId === st.id).sort((a, b) => a.date.localeCompare(b.date));
       rows.push([st.name, ...VALS.map(x => se.filter(e => e.value === x.v).length), se.length, db.grades[gradeKey(p, st)] || '',
         se.filter(e => e.note).map(e => `${fmt(e.date, {day:'numeric', month:'numeric'})} ${VAL[e.value].s} ${e.note}`).join(' | ')]);
@@ -361,6 +384,7 @@ function tabZeitraeume(c) {
       return `<div class="card" style="margin-bottom:12px"><div class="row" style="align-items:flex-start"><div style="flex:3 1 260px">
         <h3 style="margin:0 0 4px">${esc(p.name)}</h3>
         <div>${esc(fmt(p.start, {day:'numeric', month:'long', year:'numeric'}))} – ${esc(fmt(p.end, {day:'numeric', month:'long', year:'numeric'}))}</div>
+        <div>${hasSel(p) ? `<b>Bewertet:</b> ${periodStudents(c, p).sort(byName).map(st => esc(st.name)).join(', ')}` : 'Bewertet: ganze Klasse'}</div>
         <div class="muted">Bemerkungen: ${p.weekdays.length ? p.weekdays.map(d => WD[d]).join(', ') : 'keine Tage gewählt'}${(p.interval || 1) > 1 ? ', alle ' + p.interval + ' Wochen' : ''} um ${esc(p.time)} Uhr · ${days.length} Termine${next ? ' · nächster: ' + esc(fmt(next)) : ''}</div></div>
         <div class="row" style="flex:2 1 260px;justify-content:flex-end"><button class="btn" data-ics="${esc(p.id)}">Erinnerungen in Kalender</button><button class="btn ghost" data-ep="${esc(p.id)}">Bearbeiten</button></div></div></div>`;
     }).join('') : `<div class="card empty"><p class="muted">Ein Bewertungszeitraum ist z. B. ein Halbjahr oder ein Quartal. Du legst fest, an welchen Wochentagen du Bemerkungen eintragen willst.</p></div>`}
@@ -373,17 +397,34 @@ function tabZeitraeume(c) {
 function periodDialog(c, p) {
   const isNew = !p;
   const t = today();
-  p = p || {id: uid(), name: c.periods.length ? `Zeitraum ${c.periods.length + 1}` : '1. Halbjahr', start: t, end: addDays(t, 90), weekdays: [], interval: 1, time: '14:00'};
+  const last = [...c.periods].sort((a, b) => a.start.localeCompare(b.start)).pop();
+  const nStart = last && addDays(last.end, 1) > t ? addDays(last.end, 1) : t;
+  p = p || {id: uid(), name: c.periods.length ? `Zeitraum ${c.periods.length + 1}` : '1. Halbjahr', start: nStart, end: addDays(nStart, last ? daysBetween(last.start, last.end) : 90),
+    weekdays: last ? [...last.weekdays] : [], interval: last ? last.interval || 1 : 1, time: last ? last.time : '14:00', students: hasSel(last) ? [] : undefined};
+  const selMode = hasSel(p), chosen = new Set(hasSel(p) ? p.students : []);
+  const others = c.periods.filter(x => x.id !== p.id && hasSel(x));
+  const timesPicked = st => others.filter(x => x.students.includes(st.id)).length;
   dialog(`<h3>${isNew ? 'Neuer Zeitraum' : 'Zeitraum bearbeiten'}</h3>
     <label class="f"><span>Bezeichnung</span><input name="name" value="${esc(p.name)}" required></label>
     <div class="row"><label class="f"><span>Beginn</span><input type="date" name="start" value="${p.start}" required></label><label class="f"><span>Ende</span><input type="date" name="end" value="${p.end}" required></label></div>
     <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Bemerkungstage</span><div class="wd">${[1,2,3,4,5,6].map(d => `<label><input type="checkbox" name="wd" value="${d}" ${p.weekdays.includes(d) ? 'checked' : ''}><span>${WD[d]}</span></label>`).join('')}</div></div>
     <div class="row" style="margin-top:12px"><label class="f"><span>Rhythmus</span><select name="interval">${[1,2,3,4].map(n => `<option value="${n}" ${n === (p.interval || 1) ? 'selected' : ''}>${n === 1 ? 'jede Woche' : 'alle ' + n + ' Wochen'}</option>`).join('')}</select></label>
     <label class="f"><span>Erinnerung um</span><input type="time" name="time" value="${p.time}" required></label></div>
-    <p class="muted" style="font-size:14px;margin:0">Wähle am besten die Tage, an denen du die Klasse unterrichtest – die Erinnerung kommt dann nach der Stunde.</p>
+    <p class="muted" style="font-size:14px;margin:0 0 16px">Wähle am besten die Tage, an denen du die Klasse unterrichtest – die Erinnerung kommt dann nach der Stunde.</p>
+    <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Wer wird in diesem Zeitraum bewertet?</span>
+      <div class="wd"><label style="flex:1"><input type="radio" name="who" value="all" ${selMode ? '' : 'checked'}><span>Ganze Klasse</span></label><label style="flex:1"><input type="radio" name="who" value="sel" ${selMode ? 'checked' : ''}><span>Ausgewählte</span></label></div></div>
+    <div id="selbox" ${selMode ? '' : 'hidden'}>
+      <div class="row" style="margin-bottom:8px"><b id="selcnt" style="flex:1 1 120px"></b>
+        <button type="button" class="btn ghost" data-pick="none" style="flex:none">Keine</button>
+        <button type="button" class="btn ghost" data-pick="new" style="flex:none" ${others.length ? '' : 'hidden'}>Noch nicht dran</button></div>
+      <div class="pick">${[...c.students].sort(byName).map(st => { const n = timesPicked(st); return `<label><input type="checkbox" name="st" value="${esc(st.id)}" ${chosen.has(st.id) ? 'checked' : ''}><span>${esc(st.name)}</span><span class="muted" style="margin-left:auto;font-size:14px">${n ? 'schon ' + n + '× dran' : others.length ? 'noch nicht dran' : ''}</span></label>`; }).join('') || '<p class="muted">Noch keine Schüler*innen in der Klasse.</p>'}</div>
+    </div>
     <div class="acts">${isNew ? '' : '<button type="button" class="btn danger" data-x="del" style="margin-right:auto">Löschen</button>'}<button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
   f => {
     if (f.end.value < f.start.value) { toast('Das Ende liegt vor dem Beginn.'); return false; }
+    const sel = f.querySelector('[name=who]:checked').value === 'sel' ? [...f.querySelectorAll('[name=st]:checked')].map(i => i.value) : undefined;
+    if (sel && !sel.length) { toast('Bitte mindestens eine Person auswählen – oder „Ganze Klasse“.'); return false; }
+    if (sel) p.students = sel; else delete p.students;
     Object.assign(p, {name: f.name.value.trim() || 'Zeitraum', start: f.start.value, end: f.end.value,
       weekdays: [...f.querySelectorAll('[name=wd]:checked')].map(i => +i.value), interval: +f.interval.value, time: f.time.value || '14:00'});
     if (isNew) c.periods.push(p);
@@ -391,7 +432,18 @@ function periodDialog(c, p) {
     if (isNew) toast('Zeitraum gespeichert – jetzt Erinnerungen in den Kalender holen?', () => icsDialog(c, p), 'Ja');
   },
   {del: () => confirmDlg(`Zeitraum „${p.name}“ löschen? Die Bemerkungen bleiben erhalten, die eingetragenen Noten dieses Zeitraums werden gelöscht.`, () => {
-    c.periods = c.periods.filter(x => x.id !== p.id); Object.keys(db.grades).forEach(k => k.startsWith(p.id + '|') && delete db.grades[k]); save(); render(); })});
+    c.periods = c.periods.filter(x => x.id !== p.id); Object.keys(db.grades).forEach(k => k.startsWith(p.id + '|') && delete db.grades[k]); save(); render(); })},
+  d => {
+    const box = d.querySelector('#selbox'), cnt = d.querySelector('#selcnt');
+    const upd = () => { cnt.textContent = `${d.querySelectorAll('[name=st]:checked').length} ausgewählt`; };
+    d.querySelectorAll('[name=who]').forEach(r => r.onchange = () => { box.hidden = d.querySelector('[name=who]:checked').value !== 'sel'; });
+    d.querySelectorAll('[name=st]').forEach(i => i.onchange = upd);
+    d.querySelectorAll('[data-pick]').forEach(b => b.onclick = () => {
+      d.querySelectorAll('[name=st]').forEach(i => { i.checked = b.dataset.pick === 'new' ? !timesPicked(c.students.find(st => st.id === i.value)) : false; });
+      upd();
+    });
+    upd();
+  });
 }
 
 // ----- Kalender (ICS) -----
@@ -566,7 +618,7 @@ document.addEventListener('click', e => {
     if (k === 'home') go('#/'); else if (k === 'newclass') newClassDialog(); else if (k === 'demo') demo();
     else if (k === 'backup') backup(); else if (k === 'restore') $('#fileIn').click();
   }
-  const o = e.target.closest('[data-open]'); if (o) { tmpDate = today(); overviewPeriod = null; go(`#/k/${o.dataset.open}/erfassen`); }
+  const o = e.target.closest('[data-open]'); if (o) { tmpDate = today(); overviewPeriod = null; showAll = false; go(`#/k/${o.dataset.open}/erfassen`); }
 });
 // Datum aktualisieren, wenn die App über Nacht offen bleibt
 let lastDay = today();

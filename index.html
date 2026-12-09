@@ -122,7 +122,7 @@ footer{max-width:1100px;margin:0 auto;padding:0 16px 40px;display:flex;gap:10px;
 <input type="file" id="fileIn" accept=".json,application/json" hidden>
 <script>
 {
-const APP_VERSION = '4 (Alle Klassen erfassen)';
+const APP_VERSION = '5 (Warnung ohne Zeitraum)';
 const KEY = 'muendlich-v1';
 const VALS = [
   {v:2, s:'++', c:'v2', col:'var(--p2)'},
@@ -194,6 +194,8 @@ const gradeKey = (p, st) => p.id + '|' + st.id;
 // p.students: null/fehlend = ganze Klasse, sonst Liste ausgewählter IDs
 const hasSel = p => !!p && Array.isArray(p.students);
 const periodStudents = (c, p) => hasSel(p) ? c.students.filter(st => p.students.includes(st.id)) : c.students;
+// Schüler*innen, die in keinem Zeitraum vorkommen (ein Zeitraum für die ganze Klasse deckt alle ab)
+const withoutPeriod = c => c.periods.some(p => !hasSel(p)) ? [] : c.students.filter(st => !c.periods.some(p => p.students.includes(st.id))).sort(byName);
 const activePeriods = (c, s) => c.periods.filter(p => p.start <= s && s <= p.end);
 const selLabel = (c, p) => hasSel(p) ? `${periodStudents(c, p).length} von ${c.students.length} Schüler*innen` : 'ganze Klasse';
 const dayPicker = (name, sel, days = [1, 2, 3, 4, 5]) => `<div class="wd">${days.map(d => `<label><input type="checkbox" name="${name}" value="${d}" ${sel.includes(d) ? 'checked' : ''}><span>${WD[d]}</span></label>`).join('')}</div>`;
@@ -254,7 +256,8 @@ function renderKlassen() {
       else prog = `<div class="muted" style="font-size:14px;margin-top:6px">Noch kein Zeitraum</div>`;
       return `<button class="card klasse" data-open="${esc(c.id)}"><h3>${esc(c.name)}</h3>
         <div class="muted">${esc(c.subject || '–')} · ${c.students.length} Schüler*innen · ${SCALE_NAME[c.scale]}</div>
-        <div class="muted" style="font-size:14px">Unterricht: ${daysText(c.days)}</div>${prog}</button>`;
+        <div class="muted" style="font-size:14px">Unterricht: ${daysText(c.days)}</div>${prog}
+        ${c.periods.length && withoutPeriod(c).length ? `<div style="font-size:14px;margin-top:8px;color:var(--warnink);background:var(--warn);border-radius:8px;padding:4px 8px">⚠ ${withoutPeriod(c).length} ohne Zeitraum</div>` : ''}</button>`;
     }).join('')}</div>
     <div class="toolbar" style="margin-top:16px"><button class="btn pri" data-a="newclass">Neue Klasse</button></div>`;
 }
@@ -399,7 +402,10 @@ function studentDialog(c, st, p) {
 // ----- Zeiträume -----
 function tabZeitraeume(c) {
   const ps = [...c.periods].sort((a, b) => a.start.localeCompare(b.start));
+  const missing = ps.length ? withoutPeriod(c) : [];
   $('#app').innerHTML = `<div class="toolbar"><button class="btn pri" id="np">Neuer Zeitraum</button></div>
+    ${missing.length ? `<div class="hint warn row" style="align-items:flex-start"><span style="flex:1 1 300px"><b>⚠ Noch kein Zeitraum für ${missing.length === 1 ? '1 Schüler*in' : missing.length + ' Schüler*innen'}:</b><br>${missing.map(st => esc(st.name)).join(', ')}</span>
+      <button class="btn" id="npmiss" style="flex:none">Zeitraum für ${missing.length === 1 ? 'diese*n' : 'diese'} anlegen</button></div>` : ''}
     ${ps.length ? ps.map(p => {
       const days = [];
       for (let s = p.start; s <= p.end && days.length < 400; s = addDays(s, 1)) if (isRemarkDay(c, p, s)) days.push(s);
@@ -413,17 +419,18 @@ function tabZeitraeume(c) {
     }).join('') : `<div class="card empty"><p class="muted">Ein Bewertungszeitraum ist z. B. ein Halbjahr, ein Quartal oder ein paar Wochen für eine kleine Gruppe. Du legst fest, wer bewertet wird und an welchen Tagen dich der Kalender erinnert.</p></div>`}
     <div class="hint"><b>So funktionieren die Erinnerungen:</b> „Erinnerungen in Kalender“ erzeugt eine Kalenderdatei mit den Erinnerungstagen und dem Termin „Noten erstellen“ am Ende des Zeitraums (mit Vorwarnung zwei Tage vorher). Auf dem iPad: Datei öffnen → „Alle hinzufügen“. Dein Kalender erinnert dich dann zuverlässig – auch wenn die App geschlossen ist. Die Termine enthalten <b>keine Schülerdaten</b> – nur den Hinweis, die App zu öffnen, und den Klassennamen.</div>`;
   $('#np').onclick = () => periodDialog(c);
+  const nm = $('#npmiss'); if (nm) nm.onclick = () => periodDialog(c, null, missing.map(st => st.id));
   $('#app').querySelectorAll('[data-ep]').forEach(b => b.onclick = () => periodDialog(c, c.periods.find(p => p.id === b.dataset.ep)));
   $('#app').querySelectorAll('[data-ics]').forEach(b => b.onclick = () => icsDialog(c, c.periods.find(p => p.id === b.dataset.ics)));
 }
 
-function periodDialog(c, p) {
+function periodDialog(c, p, preset) {
   const isNew = !p;
   const t = today();
   const last = [...c.periods].sort((a, b) => a.start.localeCompare(b.start)).pop();
   const nStart = last && addDays(last.end, 1) > t ? addDays(last.end, 1) : t;
   p = p || {id: uid(), name: c.periods.length ? `Zeitraum ${c.periods.length + 1}` : '1. Halbjahr', start: nStart, end: addDays(nStart, last ? daysBetween(last.start, last.end) : 90),
-    weekdays: last ? remDays(c, last) : [...c.days], interval: last ? last.interval || 1 : 1, time: last ? last.time : '14:00', students: hasSel(last) ? [] : undefined};
+    weekdays: last ? remDays(c, last) : [...c.days], interval: last ? last.interval || 1 : 1, time: last ? last.time : '14:00', students: preset ? [...preset] : hasSel(last) ? [] : undefined};
   const selMode = hasSel(p), chosen = new Set(hasSel(p) ? p.students : []);
   const others = c.periods.filter(x => x.id !== p.id && hasSel(x));
   const timesPicked = st => others.filter(x => x.students.includes(st.id)).length;

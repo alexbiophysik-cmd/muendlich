@@ -116,6 +116,7 @@ footer{max-width:1100px;margin:0 auto;padding:0 16px 40px;display:flex;gap:10px;
 <input type="file" id="fileIn" accept=".json,application/json" hidden>
 <script>
 {
+const APP_VERSION = '3 (Schülerauswahl)';
 const KEY = 'muendlich-v1';
 const VALS = [
   {v:2, s:'++', c:'v2', col:'var(--p2)'},
@@ -216,7 +217,7 @@ function tasksFor(s) {
 function renderHome() {
   $('#hrow').innerHTML = `<h1>Mündlich <small>Notenhelfer</small></h1>`;
   $('#tabs').innerHTML = '';
-  $('#foot').innerHTML = `<button class="btn ghost" data-a="backup">Sicherung speichern</button><button class="btn ghost" data-a="restore">Sicherung laden</button>`;
+  $('#foot').innerHTML = `<button class="btn ghost" data-a="backup">Sicherung speichern</button><button class="btn ghost" data-a="restore">Sicherung laden</button><span class="muted" style="margin-left:auto;align-self:center;font-size:14px">Version ${APP_VERSION}</span>`;
   const t = today();
   const tasks = tasksFor(t);
   if (!db.classes.length) {

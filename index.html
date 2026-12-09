@@ -102,6 +102,12 @@ dialog h3{margin:0 0 14px;font-size:20px}
 #toast.on{transform:translateX(-50%)}
 #toast button{background:#33406e;color:#fff;border:0;min-height:38px}
 .empty{text-align:center;padding:40px 16px}
+.err{color:var(--m2);font-weight:600;margin:8px 0 0}
+.cblock{margin-bottom:14px;padding:12px 16px 4px}
+.chead{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding-bottom:8px;border-bottom:2px solid var(--line)}
+.chead h3{margin:0;font-size:20px}
+.chead .row>*{flex:none}
+.klasse{align-self:start}
 footer{max-width:1100px;margin:0 auto;padding:0 16px 40px;display:flex;gap:10px;flex-wrap:wrap}
 @media(max-width:600px){.st{grid-template-columns:1fr}.v{width:auto;flex:1}.vals{width:100%}table{font-size:14px}th,td{padding:8px 4px}}
 @media(prefers-reduced-motion:reduce){#toast{transition:none}}
@@ -116,7 +122,7 @@ footer{max-width:1100px;margin:0 auto;padding:0 16px 40px;display:flex;gap:10px;
 <input type="file" id="fileIn" accept=".json,application/json" hidden>
 <script>
 {
-const APP_VERSION = '3 (Schülerauswahl)';
+const APP_VERSION = '4 (Alle Klassen erfassen)';
 const KEY = 'muendlich-v1';
 const VALS = [
   {v:2, s:'++', c:'v2', col:'var(--p2)'},
@@ -140,7 +146,9 @@ function load() {
   try { const d = JSON.parse(localStorage.getItem(KEY)); if (d && d.classes) return fix(d); } catch (e) {}
   return {classes: [], entries: [], grades: {}};
 }
-function fix(d) { d.entries ||= []; d.grades ||= {}; d.classes.forEach(c => { c.students ||= []; c.periods ||= []; c.scale ||= '1-6'; }); return d; }
+function fix(d) { d.entries ||= []; d.grades ||= {}; d.classes.forEach(c => { c.students ||= []; c.periods ||= []; c.scale ||= '1-6';
+    c.periods.forEach(p => { p.weekdays = (p.weekdays || []).filter(x => x >= 1 && x <= 5); });
+    if (!Array.isArray(c.days) || !c.days.length) { const u = [...new Set(c.periods.flatMap(p => p.weekdays))].sort(); c.days = u.length ? u : [1, 2, 3, 4, 5]; } }); return d; }
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(db)); }
   catch (e) { toast('Speichern fehlgeschlagen – bitte Sicherung exportieren!'); }
@@ -162,11 +170,20 @@ const monday = s => { const d = parse(s); d.setDate(d.getDate() - ((d.getDay() +
 const byName = (a, b) => a.name.localeCompare(b.name, 'de');
 const cls = id => db.classes.find(c => c.id === id);
 
-function isRemarkDay(p, s) {
+const WDL = ['Sonntag','Montag','Dienstag','Mittwoch','Donnerstag','Freitag','Samstag'];
+const isWeekend = s => [0, 6].includes(parse(s).getDay());
+const teaches = (c, s) => c.days.includes(parse(s).getDay());
+const remDays = (c, p) => p.weekdays.filter(d => c.days.includes(d)).sort();
+function isRemarkDay(c, p, s) {
   if (s < p.start || s > p.end) return false;
-  if (!p.weekdays.includes(parse(s).getDay())) return false;
+  if (!remDays(c, p).includes(parse(s).getDay())) return false;
   const w = Math.round(daysBetween(monday(p.start), monday(s)) / 7);
   return w % (p.interval || 1) === 0;
+}
+// nächster/voriger Tag, an dem mindestens eine Klasse Unterricht hat (nie Wochenende)
+function stepDay(s, dir) {
+  for (let i = 1; i <= 14; i++) { const n = addDays(s, dir * i); if (!isWeekend(n) && (!db.classes.length || db.classes.some(c => teaches(c, n)))) return n; }
+  return addDays(s, dir);
 }
 function currentPeriod(c, s = today()) {
   const ps = [...c.periods].sort((a, b) => a.start.localeCompare(b.start));
@@ -179,36 +196,33 @@ const hasSel = p => !!p && Array.isArray(p.students);
 const periodStudents = (c, p) => hasSel(p) ? c.students.filter(st => p.students.includes(st.id)) : c.students;
 const activePeriods = (c, s) => c.periods.filter(p => p.start <= s && s <= p.end);
 const selLabel = (c, p) => hasSel(p) ? `${periodStudents(c, p).length} von ${c.students.length} Schüler*innen` : 'ganze Klasse';
+const dayPicker = (name, sel, days = [1, 2, 3, 4, 5]) => `<div class="wd">${days.map(d => `<label><input type="checkbox" name="${name}" value="${d}" ${sel.includes(d) ? 'checked' : ''}><span>${WD[d]}</span></label>`).join('')}</div>`;
+const checkedDays = (f, name) => [...f.querySelectorAll(`[name=${name}]:checked`)].map(i => +i.value).sort();
+const daysText = ds => ds.length ? ds.map(d => WD[d]).join(', ') : '–';
 
 // ---------- Navigation ----------
-let view = {page: 'home'};
+let view = {page: 'home', tab: 'erfassen'};
+let lastHome = 'erfassen';
 let tmpDate = today();
 function go(h) { location.hash = h; }
 function route() {
   const [, k, id, tab] = location.hash.split('/');
-  if (k === 'k' && cls(id)) view = {page: 'class', id, tab: tab || 'erfassen'};
-  else view = {page: 'home'};
-  render();
+  if (k === 'k' && cls(id)) view = {page: 'class', id, tab: ['uebersicht', 'zeitraeume', 'klasse'].includes(tab) ? tab : 'uebersicht'};
+  else { view = {page: 'home', tab: k === 'klassen' ? 'klassen' : 'erfassen'}; lastHome = view.tab; }
+  render(); scrollTo(0, 0);
 }
 addEventListener('hashchange', route);
 
 // ---------- Rendering ----------
 const $ = s => document.querySelector(s);
-function render() {
-  if (view.page === 'class') renderClass(); else renderHome();
-  scrollTo(0, 0);
-}
+function render() { if (view.page === 'class') renderClass(); else renderHome(); }
 
 function tasksFor(s) {
   const out = [];
   db.classes.forEach(c => c.periods.forEach(p => {
-    if (isRemarkDay(p, s)) {
-      const n = entriesOf(c, s, s).length;
-      out.push({c, p, kind: 'rem', t: `${c.name}${c.subject ? ' · ' + c.subject : ''}: Bemerkungen eintragen`, d: (n ? `${n} heute eingetragen` : 'heute ist ein Bemerkungstag') + (hasSel(p) ? ` · ${p.name}: ${selLabel(c, p)}` : '')});
-    }
     const left = daysBetween(s, p.end);
     const missing = periodStudents(c, p).filter(st => !db.grades[gradeKey(p, st)]).length;
-    if (missing && left <= 7 && left >= -30) out.push({c, p, kind: 'grade', t: `${c.name}${c.subject ? ' · ' + c.subject : ''}: Noten erstellen (${p.name})`,
+    if (missing && left <= 7 && left >= -30) out.push({c, p, t: `${c.name}${c.subject ? ' · ' + c.subject : ''}: Noten erstellen (${p.name})`,
       d: (left > 0 ? `Zeitraum endet in ${left} Tag${left === 1 ? '' : 'en'}` : left === 0 ? 'Zeitraum endet heute' : `Zeitraum seit ${-left} Tag${left === -1 ? '' : 'en'} beendet`) + ` · ${missing} offen`});
   }));
   return out;
@@ -216,98 +230,105 @@ function tasksFor(s) {
 
 function renderHome() {
   $('#hrow').innerHTML = `<h1>Mündlich <small>Notenhelfer</small></h1>`;
-  $('#tabs').innerHTML = '';
   $('#foot').innerHTML = `<button class="btn ghost" data-a="backup">Sicherung speichern</button><button class="btn ghost" data-a="restore">Sicherung laden</button><span class="muted" style="margin-left:auto;align-self:center;font-size:14px">Version ${APP_VERSION}</span>`;
-  const t = today();
-  const tasks = tasksFor(t);
   if (!db.classes.length) {
+    $('#tabs').innerHTML = '';
     $('#app').innerHTML = `<div class="card empty"><h2>Willkommen!</h2>
-      <p class="muted">Lege deine erste Klasse an, trage die Namen ein und bestimme einen Bewertungszeitraum.<br>Alle Daten bleiben nur auf diesem Gerät.</p>
+      <p class="muted">Lege deine erste Klasse an, trage Namen und Unterrichtstage ein und bestimme einen Bewertungszeitraum.<br>Alle Daten bleiben nur auf diesem Gerät.</p>
       <div class="row" style="justify-content:center;max-width:460px;margin:20px auto 0">
       <button class="btn pri" data-a="newclass">Neue Klasse</button><button class="btn" data-a="demo">Beispielklasse ausprobieren</button></div></div>`;
     return;
   }
-  $('#app').innerHTML = `
-    <h2>Heute · ${esc(fmtLong(t))}</h2>
-    ${tasks.length ? tasks.map((x, i) => `<button class="card task ${x.kind === 'grade' ? 'due' : ''}" data-task="${i}">
-       <span class="dot" style="background:${x.kind === 'grade' ? 'var(--m1)' : 'var(--p2)'}"></span>
-       <span><b>${esc(x.t)}</b><span class="muted" style="color:inherit;opacity:.8">${esc(x.d)}</span></span></button>`).join('')
-      : `<p class="muted">Heute steht nichts an.</p>`}
-    <h2>Klassen</h2>
-    <div class="grid">${[...db.classes].sort(byName).map(c => {
+  $('#tabs').innerHTML = [['erfassen', 'Erfassen', '#/'], ['klassen', 'Klassen & Noten', '#/klassen']].map(([k, l, h]) => `<button class="${view.tab === k ? 'on' : ''}" data-h="${h}">${l}</button>`).join('');
+  $('#tabs').querySelectorAll('button').forEach(b => b.onclick = () => go(b.dataset.h));
+  if (view.tab === 'klassen') renderKlassen(); else renderErfassen();
+}
+
+function renderKlassen() {
+  const t = today();
+  $('#app').innerHTML = `<div class="grid">${[...db.classes].sort(byName).map(c => {
       const p = currentPeriod(c);
       let prog = '';
       if (p) { const tot = daysBetween(p.start, p.end) || 1; const pc = Math.max(0, Math.min(100, daysBetween(p.start, t) / tot * 100));
-        prog = `<div class="muted" style="font-size:14px;margin-top:6px">${esc(p.name)}: ${esc(fmt(p.start))} – ${esc(fmt(p.end))}</div><div class="bar"><i style="width:${pc}%"></i></div>`; }
+        prog = `<div class="muted" style="font-size:14px;margin-top:6px">${esc(p.name)}: ${esc(fmt(p.start))} – ${esc(fmt(p.end))} · ${esc(selLabel(c, p))}</div><div class="bar"><i style="width:${pc}%"></i></div>`; }
       else prog = `<div class="muted" style="font-size:14px;margin-top:6px">Noch kein Zeitraum</div>`;
       return `<button class="card klasse" data-open="${esc(c.id)}"><h3>${esc(c.name)}</h3>
-        <div class="muted">${esc(c.subject || '–')} · ${c.students.length} Schüler*innen · ${SCALE_NAME[c.scale]}</div>${prog}</button>`;
+        <div class="muted">${esc(c.subject || '–')} · ${c.students.length} Schüler*innen · ${SCALE_NAME[c.scale]}</div>
+        <div class="muted" style="font-size:14px">Unterricht: ${daysText(c.days)}</div>${prog}</button>`;
     }).join('')}</div>
     <div class="toolbar" style="margin-top:16px"><button class="btn pri" data-a="newclass">Neue Klasse</button></div>`;
-  $('#app').querySelectorAll('[data-task]').forEach(b => b.onclick = () => {
-    const x = tasks[+b.dataset.task];
-    if (x.kind === 'rem') tmpDate = t;
-    else overviewPeriod = x.p.id;
-    go(`#/k/${x.c.id}/${x.kind === 'rem' ? 'erfassen' : 'uebersicht'}`);
+}
+
+const showAll = new Set();
+function renderErfassen() {
+  const app = $('#app'), t = today(), s = tmpDate;
+  const tasks = s === t ? tasksFor(t) : [];
+  const classes = db.classes.filter(c => teaches(c, s)).sort(byName);
+  const total = classes.reduce((n, c) => n + entriesOf(c, s, s).length, 0);
+  let body;
+  if (isWeekend(s)) body = `<div class="hint warn">Am Wochenende werden keine Bemerkungen eingetragen.</div>`;
+  else if (!classes.length) body = `<div class="hint warn">${WDL[parse(s).getDay()]}s hast du laut deinen Angaben keine Klasse. Die Unterrichtstage legst du bei jeder Klasse unter „Klasse“ fest.</div>`;
+  else body = classes.map(c => classBlock(c, s)).join('');
+  app.innerHTML = `<div class="toolbar"><button class="btn" data-d="-1" aria-label="Voriger Unterrichtstag">‹</button>
+    <input type="date" id="dt" value="${s}" aria-label="Datum"><button class="btn" data-d="1" aria-label="Nächster Unterrichtstag">›</button>
+    ${s !== t ? `<button class="btn ghost" data-d="0">Heute</button>` : ''}
+    <span class="muted">${esc(fmtLong(s))}${classes.length && !isWeekend(s) ? ` · ${classes.length} Klasse${classes.length === 1 ? '' : 'n'} · ${total} Bemerkung${total === 1 ? '' : 'en'}` : ''}</span></div>
+    ${tasks.map((x, i) => `<button class="card task due" data-task="${i}"><span class="dot" style="background:var(--m1)"></span>
+       <span><b>${esc(x.t)}</b><span style="opacity:.8"> · ${esc(x.d)}</span></span></button>`).join('')}
+    ${body}`;
+  $('#dt').onchange = e => { if (e.target.value) { tmpDate = e.target.value; render(); } };
+  app.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { const d = +b.dataset.d; tmpDate = d ? stepDay(tmpDate, d) : today(); render(); });
+  app.querySelectorAll('[data-task]').forEach(b => b.onclick = () => { const x = tasks[+b.dataset.task]; overviewPeriod = x.p.id; go(`#/k/${x.c.id}/uebersicht`); });
+  app.querySelectorAll('.cblock').forEach(sec => {
+    const c = cls(sec.dataset.c);
+    const all = sec.querySelector('[data-all]');
+    if (all) all.onclick = () => { showAll.has(c.id) ? showAll.delete(c.id) : showAll.add(c.id); render(); };
+    sec.querySelectorAll('.st').forEach(row => {
+      const st = c.students.find(x => x.id === row.dataset.st);
+      row.querySelector('.nm').onclick = () => studentDialog(c, st, currentPeriod(c, s));
+      row.querySelectorAll('.v').forEach(b => b.onclick = () => {
+        const e = {id: uid(), classId: c.id, studentId: st.id, date: s, value: +b.dataset.v, note: '', at: Date.now()};
+        db.entries.push(e); save();
+        row.querySelector('.chips').insertAdjacentHTML('beforeend', chip(e));
+        bindChips(c, row);
+        toast(`${st.name}: ${VAL[e.value].s}`, () => { db.entries = db.entries.filter(x => x.id !== e.id); save(); render(); }, 'Rückgängig', 'Notiz', () => entryDialog(c, e));
+      });
+      bindChips(c, row);
+    });
   });
+}
+
+function classBlock(c, s) {
+  const ents = entriesOf(c, s, s);
+  const act = activePeriods(c, s);
+  const focusAll = !act.length || act.some(x => !hasSel(x));
+  const focus = new Set(act.flatMap(x => hasSel(x) ? x.students : []));
+  const open = showAll.has(c.id);
+  let list = [...c.students].sort(byName);
+  const extra = focusAll ? 0 : list.filter(st => !focus.has(st.id)).length;
+  if (!focusAll && !open) list = list.filter(st => focus.has(st.id) || ents.some(e => e.studentId === st.id));
+  const info = act.length ? act.map(p => `${esc(p.name)}: ${esc(selLabel(c, p))}`).join(' · ') : 'kein laufender Bewertungszeitraum';
+  return `<section class="card cblock" data-c="${esc(c.id)}">
+    <div class="chead"><div style="flex:1 1 220px"><h3>${esc(c.name)} <span class="muted" style="font-weight:400;font-size:16px">${esc(c.subject || '')}</span></h3>
+      <div class="muted" style="font-size:14px">${info}${ents.length ? ` · ${ents.length} heute` : ''}</div></div>
+      <div class="row" style="flex:none;gap:8px">${extra ? `<button class="btn ghost" data-all>${open ? 'Nur Ausgewählte' : `Alle anzeigen (+${extra})`}</button>` : ''}<button class="btn ghost" data-open="${esc(c.id)}">Übersicht</button></div></div>
+    ${c.students.length ? list.map(st => `<div class="st" data-st="${esc(st.id)}"><span class="nm" title="Verlauf anzeigen">${esc(st.name)}${!focusAll && !focus.has(st.id) ? ' <span class="muted" style="font-weight:400;font-size:14px">· nicht ausgewählt</span>' : ''}</span>
+        <div class="vals">${VALS.map(x => `<button class="v ${x.c}" data-v="${x.v}" aria-label="${esc(st.name)} ${x.s}">${x.s}</button>`).join('')}</div>
+        <div class="chips">${ents.filter(e => e.studentId === st.id).map(chip).join('')}</div></div>`).join('') : '<p class="muted">Noch keine Schüler*innen eingetragen.</p>'}
+  </section>`;
 }
 
 let overviewPeriod = null;
-let showAll = false;
 function renderClass() {
   const c = cls(view.id);
   $('#hrow').innerHTML = `<button class="back" aria-label="Zurück" data-a="home">‹</button><h1>${esc(c.name)} <small>${esc(c.subject || '')}</small></h1>`;
-  const tabs = [['erfassen','Erfassen'],['uebersicht','Übersicht & Noten'],['zeitraeume','Zeiträume'],['klasse','Klasse']];
+  const tabs = [['uebersicht', 'Übersicht & Noten'], ['zeitraeume', 'Zeiträume'], ['klasse', 'Klasse']];
   $('#tabs').innerHTML = tabs.map(([k, l]) => `<button class="${view.tab === k ? 'on' : ''}" data-tab="${k}">${l}</button>`).join('');
   $('#tabs').querySelectorAll('button').forEach(b => b.onclick = () => go(`#/k/${c.id}/${b.dataset.tab}`));
   $('#foot').innerHTML = '';
-  ({erfassen: tabErfassen, uebersicht: tabUebersicht, zeitraeume: tabZeitraeume, klasse: tabKlasse})[view.tab](c);
+  ({uebersicht: tabUebersicht, zeitraeume: tabZeitraeume, klasse: tabKlasse})[view.tab](c);
 }
 
-// ----- Erfassen -----
-function tabErfassen(c) {
-  const app = $('#app');
-  if (!c.students.length) { app.innerHTML = `<div class="card empty"><p>Noch keine Schüler*innen in dieser Klasse.</p><button class="btn pri" data-tab2="klasse">Namen eintragen</button></div>`; app.querySelector('button').onclick = () => go(`#/k/${c.id}/klasse`); return; }
-  const p = currentPeriod(c, tmpDate);
-  let hint = '';
-  if (!c.periods.length) hint = `<div class="hint">Tipp: Lege unter „Zeiträume“ einen Bewertungszeitraum an, dann bekommst du Erinnerungen.</div>`;
-  else if (p && isRemarkDay(p, tmpDate)) hint = `<div class="hint">Bemerkungstag im Zeitraum „${esc(p.name)}“.</div>`;
-  else if (p && (tmpDate < p.start || tmpDate > p.end)) hint = `<div class="hint warn">Dieses Datum liegt in keinem Bewertungszeitraum.</div>`;
-  const ents = entriesOf(c, tmpDate, tmpDate);
-  const act = activePeriods(c, tmpDate);
-  const focusAll = !act.length || act.some(x => !hasSel(x));
-  const focus = new Set(act.flatMap(x => hasSel(x) ? x.students : []));
-  let list = [...c.students].sort(byName);
-  if (!focusAll) {
-    const extra = list.filter(st => !focus.has(st.id)).length;
-    hint += `<div class="hint row" style="justify-content:space-between"><span style="flex:1 1 240px">Bewertet ${act.length > 1 ? 'in den Zeiträumen ' + act.map(x => '„' + esc(x.name) + '“').join(', ') : 'im Zeitraum „' + esc(act[0].name) + '“'}: <b>${focus.size}</b> Schüler*innen</span>
-      <button class="btn" id="showall" style="flex:none">${showAll ? 'Nur Ausgewählte zeigen' : `Alle anzeigen (+${extra})`}</button></div>`;
-    if (!showAll) list = list.filter(st => focus.has(st.id) || ents.some(e => e.studentId === st.id));
-  }
-  app.innerHTML = `<div class="toolbar"><button class="btn" data-d="-1" aria-label="Tag zurück">‹</button>
-    <input type="date" id="dt" value="${tmpDate}" aria-label="Datum"><button class="btn" data-d="1" aria-label="Tag vor">›</button>
-    ${tmpDate !== today() ? `<button class="btn ghost" data-d="0">Heute</button>` : ''}
-    <span class="muted">${esc(fmtLong(tmpDate))} · ${ents.length} Bemerkung${ents.length === 1 ? '' : 'en'}</span></div>${hint}
-    <div class="card" style="padding:4px 12px">${list.map(st => `
-      <div class="st" data-st="${esc(st.id)}"><span class="nm" title="Verlauf anzeigen">${esc(st.name)}${!focusAll && !focus.has(st.id) ? ' <span class="muted" style="font-weight:400;font-size:14px">· nicht ausgewählt</span>' : ''}</span>
-        <div class="vals">${VALS.map(x => `<button class="v ${x.c}" data-v="${x.v}" aria-label="${esc(st.name)} ${x.s}">${x.s}</button>`).join('')}</div>
-        <div class="chips">${ents.filter(e => e.studentId === st.id).map(chip).join('')}</div></div>`).join('')}</div>`;
-  const sa = $('#showall'); if (sa) sa.onclick = () => { showAll = !showAll; render(); };
-  $('#dt').onchange = e => { if (e.target.value) { tmpDate = e.target.value; render(); } };
-  app.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { const d = +b.dataset.d; tmpDate = d ? addDays(tmpDate, d) : today(); render(); });
-  app.querySelectorAll('.st').forEach(row => {
-    const st = c.students.find(s => s.id === row.dataset.st);
-    row.querySelector('.nm').onclick = () => studentDialog(c, st, currentPeriod(c, tmpDate));
-    row.querySelectorAll('.v').forEach(b => b.onclick = () => {
-      const e = {id: uid(), classId: c.id, studentId: st.id, date: tmpDate, value: +b.dataset.v, note: '', at: Date.now()};
-      db.entries.push(e); save();
-      row.querySelector('.chips').insertAdjacentHTML('beforeend', chip(e));
-      bindChips(c, row);
-      toast(`${st.name}: ${VAL[e.value].s}`, () => { db.entries = db.entries.filter(x => x.id !== e.id); save(); render(); }, 'Rückgängig', 'Notiz', () => entryDialog(c, e));
-    });
-    bindChips(c, row);
-  });
-}
 const chip = e => `<button class="chip" style="background:${VAL[e.value].col}" data-e="${esc(e.id)}">${VAL[e.value].s}${e.note ? ` <em>${esc(e.note)}</em>` : ' <em>Notiz …</em>'}</button>`;
 function bindChips(c, row) { row.querySelectorAll('.chip').forEach(ch => ch.onclick = () => entryDialog(c, db.entries.find(e => e.id === ch.dataset.e))); }
 
@@ -319,7 +340,8 @@ function entryDialog(c, e) {
     <label class="f"><span>Notiz (optional)</span><input name="note" value="${esc(e.note)}" placeholder="z. B. gute Idee zur Gleichung" autocomplete="off"></label>
     <label class="f"><span>Datum</span><input type="date" name="date" value="${e.date}" required></label>
     <div class="acts"><button type="button" class="btn danger" data-x="del" style="margin-right:auto">Löschen</button><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
-  f => { e.value = +f.value.value; e.note = f.note.value.trim(); e.date = f.date.value || e.date; save(); render(); },
+  f => { const nd = f.date.value || e.date; if (!teaches(c, nd)) return `${WDL[parse(nd).getDay()]}s unterrichtest du ${c.name} nicht – bitte einen Unterrichtstag wählen (${daysText(c.days)}).`;
+    e.value = +f.value.value; e.note = f.note.value.trim(); e.date = nd; save(); render(); },
   {del: () => { const copy = {...e}; db.entries = db.entries.filter(x => x.id !== e.id); save(); render(); toast('Bemerkung gelöscht', () => { db.entries.push(copy); save(); render(); }); }},
   d => d.querySelectorAll('input[name=value]').forEach(r => r.onchange = () => d.querySelectorAll('input[name=value]').forEach(q => q.nextElementSibling.style.opacity = q.checked ? 1 : .35)));
 }
@@ -380,16 +402,16 @@ function tabZeitraeume(c) {
   $('#app').innerHTML = `<div class="toolbar"><button class="btn pri" id="np">Neuer Zeitraum</button></div>
     ${ps.length ? ps.map(p => {
       const days = [];
-      for (let s = p.start; s <= p.end && days.length < 400; s = addDays(s, 1)) if (isRemarkDay(p, s)) days.push(s);
+      for (let s = p.start; s <= p.end && days.length < 400; s = addDays(s, 1)) if (isRemarkDay(c, p, s)) days.push(s);
       const next = days.find(s => s >= today());
       return `<div class="card" style="margin-bottom:12px"><div class="row" style="align-items:flex-start"><div style="flex:3 1 260px">
         <h3 style="margin:0 0 4px">${esc(p.name)}</h3>
         <div>${esc(fmt(p.start, {day:'numeric', month:'long', year:'numeric'}))} – ${esc(fmt(p.end, {day:'numeric', month:'long', year:'numeric'}))}</div>
         <div>${hasSel(p) ? `<b>Bewertet:</b> ${periodStudents(c, p).sort(byName).map(st => esc(st.name)).join(', ')}` : 'Bewertet: ganze Klasse'}</div>
-        <div class="muted">Bemerkungen: ${p.weekdays.length ? p.weekdays.map(d => WD[d]).join(', ') : 'keine Tage gewählt'}${(p.interval || 1) > 1 ? ', alle ' + p.interval + ' Wochen' : ''} um ${esc(p.time)} Uhr · ${days.length} Termine${next ? ' · nächster: ' + esc(fmt(next)) : ''}</div></div>
+        <div class="muted">Erinnerungen: ${remDays(c, p).length ? daysText(remDays(c, p)) : 'keine'}${(p.interval || 1) > 1 ? ', alle ' + p.interval + ' Wochen' : ''} um ${esc(p.time)} Uhr · ${days.length} Termine${next ? ' · nächster: ' + esc(fmt(next)) : ''}</div></div>
         <div class="row" style="flex:2 1 260px;justify-content:flex-end"><button class="btn" data-ics="${esc(p.id)}">Erinnerungen in Kalender</button><button class="btn ghost" data-ep="${esc(p.id)}">Bearbeiten</button></div></div></div>`;
-    }).join('') : `<div class="card empty"><p class="muted">Ein Bewertungszeitraum ist z. B. ein Halbjahr oder ein Quartal. Du legst fest, an welchen Wochentagen du Bemerkungen eintragen willst.</p></div>`}
-    <div class="hint"><b>So funktionieren die Erinnerungen:</b> „Erinnerungen in Kalender“ erzeugt eine Kalenderdatei mit allen Bemerkungstagen und dem Termin „Noten erstellen“ am Ende des Zeitraums (mit Vorwarnung zwei Tage vorher). Auf dem iPad: Datei öffnen → „Alle hinzufügen“. Dein Kalender erinnert dich dann zuverlässig – auch wenn die App geschlossen ist. Zusätzlich zeigt die Startseite der App die heutigen Aufgaben.</div>`;
+    }).join('') : `<div class="card empty"><p class="muted">Ein Bewertungszeitraum ist z. B. ein Halbjahr, ein Quartal oder ein paar Wochen für eine kleine Gruppe. Du legst fest, wer bewertet wird und an welchen Tagen dich der Kalender erinnert.</p></div>`}
+    <div class="hint"><b>So funktionieren die Erinnerungen:</b> „Erinnerungen in Kalender“ erzeugt eine Kalenderdatei mit den Erinnerungstagen und dem Termin „Noten erstellen“ am Ende des Zeitraums (mit Vorwarnung zwei Tage vorher). Auf dem iPad: Datei öffnen → „Alle hinzufügen“. Dein Kalender erinnert dich dann zuverlässig – auch wenn die App geschlossen ist. Die Termine enthalten <b>keine Schülerdaten</b> – nur den Hinweis, die App zu öffnen, und den Klassennamen.</div>`;
   $('#np').onclick = () => periodDialog(c);
   $('#app').querySelectorAll('[data-ep]').forEach(b => b.onclick = () => periodDialog(c, c.periods.find(p => p.id === b.dataset.ep)));
   $('#app').querySelectorAll('[data-ics]').forEach(b => b.onclick = () => icsDialog(c, c.periods.find(p => p.id === b.dataset.ics)));
@@ -401,17 +423,17 @@ function periodDialog(c, p) {
   const last = [...c.periods].sort((a, b) => a.start.localeCompare(b.start)).pop();
   const nStart = last && addDays(last.end, 1) > t ? addDays(last.end, 1) : t;
   p = p || {id: uid(), name: c.periods.length ? `Zeitraum ${c.periods.length + 1}` : '1. Halbjahr', start: nStart, end: addDays(nStart, last ? daysBetween(last.start, last.end) : 90),
-    weekdays: last ? [...last.weekdays] : [], interval: last ? last.interval || 1 : 1, time: last ? last.time : '14:00', students: hasSel(last) ? [] : undefined};
+    weekdays: last ? remDays(c, last) : [...c.days], interval: last ? last.interval || 1 : 1, time: last ? last.time : '14:00', students: hasSel(last) ? [] : undefined};
   const selMode = hasSel(p), chosen = new Set(hasSel(p) ? p.students : []);
   const others = c.periods.filter(x => x.id !== p.id && hasSel(x));
   const timesPicked = st => others.filter(x => x.students.includes(st.id)).length;
   dialog(`<h3>${isNew ? 'Neuer Zeitraum' : 'Zeitraum bearbeiten'}</h3>
     <label class="f"><span>Bezeichnung</span><input name="name" value="${esc(p.name)}" required></label>
     <div class="row"><label class="f"><span>Beginn</span><input type="date" name="start" value="${p.start}" required></label><label class="f"><span>Ende</span><input type="date" name="end" value="${p.end}" required></label></div>
-    <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Bemerkungstage</span><div class="wd">${[1,2,3,4,5,6].map(d => `<label><input type="checkbox" name="wd" value="${d}" ${p.weekdays.includes(d) ? 'checked' : ''}><span>${WD[d]}</span></label>`).join('')}</div></div>
+    <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Kalender-Erinnerung an diesen Unterrichtstagen</span>${dayPicker('wd', p.weekdays, c.days)}</div>
     <div class="row" style="margin-top:12px"><label class="f"><span>Rhythmus</span><select name="interval">${[1,2,3,4].map(n => `<option value="${n}" ${n === (p.interval || 1) ? 'selected' : ''}>${n === 1 ? 'jede Woche' : 'alle ' + n + ' Wochen'}</option>`).join('')}</select></label>
     <label class="f"><span>Erinnerung um</span><input type="time" name="time" value="${p.time}" required></label></div>
-    <p class="muted" style="font-size:14px;margin:0 0 16px">Wähle am besten die Tage, an denen du die Klasse unterrichtest – die Erinnerung kommt dann nach der Stunde.</p>
+    <p class="muted" style="font-size:14px;margin:0 0 16px">Eintragen kannst du an allen Unterrichtstagen (${daysText(c.days)}). Hier legst du nur fest, wann dich der Kalender erinnert – am besten nach der Stunde.</p>
     <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Wer wird in diesem Zeitraum bewertet?</span>
       <div class="wd"><label style="flex:1"><input type="radio" name="who" value="all" ${selMode ? '' : 'checked'}><span>Ganze Klasse</span></label><label style="flex:1"><input type="radio" name="who" value="sel" ${selMode ? 'checked' : ''}><span>Ausgewählte</span></label></div></div>
     <div id="selbox" ${selMode ? '' : 'hidden'}>
@@ -422,12 +444,12 @@ function periodDialog(c, p) {
     </div>
     <div class="acts">${isNew ? '' : '<button type="button" class="btn danger" data-x="del" style="margin-right:auto">Löschen</button>'}<button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Speichern</button></div>`,
   f => {
-    if (f.end.value < f.start.value) { toast('Das Ende liegt vor dem Beginn.'); return false; }
+    if (f.end.value < f.start.value) return 'Das Ende liegt vor dem Beginn.';
     const sel = f.querySelector('[name=who]:checked').value === 'sel' ? [...f.querySelectorAll('[name=st]:checked')].map(i => i.value) : undefined;
-    if (sel && !sel.length) { toast('Bitte mindestens eine Person auswählen – oder „Ganze Klasse“.'); return false; }
+    if (sel && !sel.length) return 'Bitte mindestens eine Person auswählen – oder „Ganze Klasse“.';
     if (sel) p.students = sel; else delete p.students;
     Object.assign(p, {name: f.name.value.trim() || 'Zeitraum', start: f.start.value, end: f.end.value,
-      weekdays: [...f.querySelectorAll('[name=wd]:checked')].map(i => +i.value), interval: +f.interval.value, time: f.time.value || '14:00'});
+      weekdays: checkedDays(f, 'wd'), interval: +f.interval.value, time: f.time.value || '14:00'});
     if (isNew) c.periods.push(p);
     save(); render();
     if (isNew) toast('Zeitraum gespeichert – jetzt Erinnerungen in den Kalender holen?', () => icsDialog(c, p), 'Ja');
@@ -449,22 +471,22 @@ function periodDialog(c, p) {
 
 // ----- Kalender (ICS) -----
 function icsText(c, p) {
-  const label = c.name + (c.subject ? ' ' + c.subject : '');
+  const label = c.name + (c.subject ? ' ' + c.subject : '');  // keine Schülerdaten im Kalender
   const icsEsc = s => String(s).replace(/\\/g, '\\\\').replace(/[,;]/g, m => '\\' + m).replace(/\n/g, '\\n');
   const dt = (s, time) => s.replace(/-/g, '') + 'T' + time.replace(':', '') + '00';
   const endTime = time => { const [h, m] = time.split(':').map(Number); const t = h * 60 + m + 15; return pad(Math.floor(t / 60) % 24) + ':' + pad(t % 60); };
   const n = new Date(), stamp = `${n.getUTCFullYear()}${pad(n.getUTCMonth() + 1)}${pad(n.getUTCDate())}T${pad(n.getUTCHours())}${pad(n.getUTCMinutes())}00Z`;
   const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Muendlich Notenhelfer//DE', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
   let first = null;
-  for (let s = p.start; s <= p.end; s = addDays(s, 1)) if (isRemarkDay(p, s)) { first = s; break; }
+  for (let s = p.start; s <= p.end; s = addDays(s, 1)) if (isRemarkDay(c, p, s)) { first = s; break; }
   if (first) L.push('BEGIN:VEVENT', `UID:rem-${p.id}@muendlich`, `DTSTAMP:${stamp}`, `DTSTART:${dt(first, p.time)}`, `DTEND:${dt(first, endTime(p.time))}`,
-    `RRULE:FREQ=WEEKLY;INTERVAL=${p.interval || 1};WKST=MO;BYDAY=${p.weekdays.map(d => WD_ICS[d]).join(',')};UNTIL=${dt(p.end, '23:59')}`,
-    `SUMMARY:${icsEsc('Mündliche Bemerkungen: ' + label)}`, `DESCRIPTION:${icsEsc('+/− für ' + label + ' in der App „Mündlich“ eintragen (' + p.name + ').')}`,
-    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Bemerkungen ' + label)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT');
+    `RRULE:FREQ=WEEKLY;INTERVAL=${p.interval || 1};WKST=MO;BYDAY=${remDays(c, p).map(d => WD_ICS[d]).join(',')};UNTIL=${dt(p.end, '23:59')}`,
+    `SUMMARY:${icsEsc('Mündlich öffnen: Bemerkungen ' + label)}`, `DESCRIPTION:${icsEsc('Erinnerung: App „Mündlich“ öffnen und Bemerkungen eintragen.')}`,
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Mündlich öffnen: Bemerkungen ' + label)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT');
   L.push('BEGIN:VEVENT', `UID:grade-${p.id}@muendlich`, `DTSTAMP:${stamp}`, `DTSTART:${dt(p.end, p.time)}`, `DTEND:${dt(p.end, endTime(p.time))}`,
-    `SUMMARY:${icsEsc('Mündliche Noten erstellen: ' + label)}`, `DESCRIPTION:${icsEsc('Der Zeitraum „' + p.name + '“ endet heute. Noten in der App „Mündlich“ unter „Übersicht & Noten“ eintragen.')}`,
-    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Noten erstellen ' + label)}`, 'TRIGGER:-P2D', 'END:VALARM',
-    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Noten erstellen ' + label)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR');
+    `SUMMARY:${icsEsc('Mündlich öffnen: Noten erstellen ' + label)}`, `DESCRIPTION:${icsEsc('Erinnerung: Ein Bewertungszeitraum endet. App „Mündlich“ öffnen und die Noten eintragen.')}`,
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Mündlich öffnen: Noten erstellen ' + label)}`, 'TRIGGER:-P2D', 'END:VALARM',
+    'BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsEsc('Mündlich öffnen: Noten erstellen ' + label)}`, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR');
   return L.map(fold).join('\r\n') + '\r\n';
 }
 function fold(line) { const out = []; let s = line; while (new TextEncoder().encode(s).length > 73) { let i = 73; while (new TextEncoder().encode(s.slice(0, i)).length > 73) i--; out.push(s.slice(0, i)); s = ' ' + s.slice(i); } out.push(s); return out.join('\r\n'); }
@@ -474,8 +496,9 @@ function icsDialog(c, p) {
   const fname = `Erinnerungen ${c.name} ${p.name}.ics`.replace(/[\\/:*?"<>|]/g, '_');
   dialog(`<h3>Erinnerungen in den Kalender</h3>
     <p>Die Datei enthält:</p><ul>
-    ${p.weekdays.length ? `<li>Bemerkungstage: ${p.weekdays.map(d => WD[d]).join(', ')}${(p.interval || 1) > 1 ? ' (alle ' + p.interval + ' Wochen)' : ''} um ${esc(p.time)} Uhr, ${esc(fmt(p.start))} bis ${esc(fmt(p.end))}</li>` : '<li class="muted">keine Bemerkungstage gewählt</li>'}
+    ${remDays(c, p).length ? `<li>Erinnerungen: ${daysText(remDays(c, p))}${(p.interval || 1) > 1 ? ' (alle ' + p.interval + ' Wochen)' : ''} um ${esc(p.time)} Uhr, ${esc(fmt(p.start))} bis ${esc(fmt(p.end))}</li>` : '<li class="muted">keine Erinnerungstage gewählt</li>'}
     <li>„Noten erstellen“ am ${esc(fmt(p.end))} – Erinnerung 2 Tage vorher und am Tag selbst</li></ul>
+    <p>Im Kalender steht nur <b>„Mündlich öffnen: Bemerkungen ${esc(c.name)}“</b> bzw. <b>„Mündlich öffnen: Noten erstellen ${esc(c.name)}“</b> – keine Namen von Schüler*innen, keine Bemerkungen, keine Noten.</p>
     <p class="muted" style="font-size:14px">Wenn du den Zeitraum später änderst, lade die Datei einfach erneut – der Kalender ersetzt die alten Termine.</p>
     <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button type="button" class="btn" data-x="share">Teilen …</button><button class="btn pri">Kalenderdatei öffnen</button></div>`,
   () => { saveFile(fname, icsText(c, p), 'text/calendar', false); },
@@ -488,7 +511,8 @@ function tabKlasse(c) {
   $('#app').innerHTML = `<div class="card"><form id="cf"><div class="row">
     <label class="f"><span>Klasse</span><input name="name" value="${esc(c.name)}" required></label>
     <label class="f"><span>Fach</span><input name="subject" value="${esc(c.subject || '')}"></label>
-    <label class="f"><span>Notensystem</span><select name="scale">${Object.keys(SCALES).map(k => `<option value="${k}" ${k === c.scale ? 'selected' : ''}>${SCALE_NAME[k]}</option>`).join('')}</select></label></div></form></div>
+    <label class="f"><span>Notensystem</span><select name="scale">${Object.keys(SCALES).map(k => `<option value="${k}" ${k === c.scale ? 'selected' : ''}>${SCALE_NAME[k]}</option>`).join('')}</select></label></div>
+    <div class="f" style="margin:0"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">Unterrichtstage – nur an diesen Tagen kann eingetragen werden</span>${dayPicker('days', c.days)}</div></form></div>
     <h2>Schüler*innen (${sts.length})</h2>
     <div class="card"><div class="list">${sts.map(st => `<div><span>${esc(st.name)}</span><button class="btn ghost" data-ren="${esc(st.id)}">Umbenennen</button><button class="btn ghost danger" data-del="${esc(st.id)}">Entfernen</button></div>`).join('') || '<p class="muted">Noch niemand eingetragen.</p>'}</div>
     <form id="addf" style="margin-top:14px"><label class="f"><span>Namen hinzufügen – einer pro Zeile (du kannst eine Liste aus Excel oder einer E-Mail einfügen)</span><textarea name="names" placeholder="Ada Lovelace&#10;Max Planck&#10;Marie Curie"></textarea></label>
@@ -497,7 +521,9 @@ function tabKlasse(c) {
   const cf = $('#cf');
   cf.onchange = () => {
     const ns = cf.scale.value;
-    const apply = () => { c.name = cf.name.value.trim() || c.name; c.subject = cf.subject.value.trim(); c.scale = ns; save(); render(); };
+    const days = checkedDays(cf, 'days');
+    if (!days.length) { toast('Mindestens ein Unterrichtstag muss gewählt sein.'); render(); return; }
+    const apply = () => { c.name = cf.name.value.trim() || c.name; c.subject = cf.subject.value.trim(); c.scale = ns; c.days = days; save(); render(); };
     if (ns !== c.scale && c.periods.some(p => c.students.some(st => db.grades[gradeKey(p, st)])))
       confirmDlg('Das Notensystem ändern? Bereits eingetragene Noten dieser Klasse werden gelöscht.', () => { c.periods.forEach(p => c.students.forEach(st => delete db.grades[gradeKey(p, st)])); apply(); }, () => render());
     else apply();
@@ -531,11 +557,14 @@ function newClassDialog() {
   dialog(`<h3>Neue Klasse</h3>
     <div class="row"><label class="f"><span>Klasse</span><input name="name" placeholder="z. B. 7b" required></label><label class="f"><span>Fach</span><input name="subject" placeholder="z. B. Mathematik"></label></div>
     <label class="f"><span>Notensystem</span><select name="scale"><option value="1-6">Noten 1–6</option><option value="0-15">Punkte 0–15 (Oberstufe)</option></select></label>
+    <div class="f"><span class="muted" style="font-size:14px;display:block;margin-bottom:4px">An welchen Tagen unterrichtest du die Klasse?</span>${dayPicker('days', [])}</div>
     <label class="f"><span>Schüler*innen – einer pro Zeile (kann auch später ergänzt werden)</span><textarea name="names"></textarea></label>
     <div class="acts"><button type="button" class="btn" data-x="cancel">Abbrechen</button><button class="btn pri">Anlegen</button></div>`,
   f => {
+    const days = checkedDays(f, 'days');
+    if (!days.length) return 'Bitte mindestens einen Unterrichtstag auswählen.';
     const seen = new Set();
-    const c = {id: uid(), name: f.name.value.trim(), subject: f.subject.value.trim(), scale: f.scale.value, periods: [],
+    const c = {id: uid(), name: f.name.value.trim(), subject: f.subject.value.trim(), scale: f.scale.value, periods: [], days,
       students: f.names.value.split(/[\n\r]+/).map(s => s.replace(/\t+/g, ' ').trim()).filter(n => n && !seen.has(n.toLowerCase()) && seen.add(n.toLowerCase())).map(name => ({id: uid(), name}))};
     db.classes.push(c); save(); go(`#/k/${c.id}/${c.students.length ? 'zeitraeume' : 'klasse'}`);
     if (c.students.length) setTimeout(() => periodDialog(c), 50);
@@ -545,11 +574,12 @@ function newClassDialog() {
 function demo() {
   const names = ['Aylin Demir','Ben Hoffmann','Clara Schulz','David Nowak','Emma Wagner','Finn Becker','Greta Wolf','Hamza Yilmaz','Ida Krüger','Jonas Richter','Lena Braun','Mia Schäfer'];
   const t = today();
-  const c = {id: uid(), name: 'Beispiel 7b', subject: 'Mathematik', scale: '1-6', students: names.map(name => ({id: uid(), name})),
-    periods: [{id: uid(), name: '1. Halbjahr', start: addDays(t, -60), end: addDays(t, 5), weekdays: [1, 3, 4, parse(t).getDay() || 1].filter((v, i, a) => v !== 0 && v !== 6 && a.indexOf(v) === i), interval: 1, time: '14:00'}]};
+  const days = [...new Set([1, 4, parse(t).getDay()])].filter(v => v >= 1 && v <= 5).sort();
+  const c = {id: uid(), name: 'Beispiel 7b', subject: 'Mathematik', scale: '1-6', days, students: names.map(name => ({id: uid(), name})),
+    periods: [{id: uid(), name: '1. Halbjahr', start: addDays(t, -60), end: addDays(t, 5), weekdays: [...days], interval: 1, time: '14:00'}]};
   db.classes.push(c);
   const notes = ['gute Idee', 'Tafelanschrieb erklärt', 'abgelenkt', 'Hausaufgabe vorgestellt', '', '', ''];
-  for (let s = c.periods[0].start; s < t; s = addDays(s, 1)) if (isRemarkDay(c.periods[0], s))
+  for (let s = c.periods[0].start; s < t; s = addDays(s, 1)) if (isRemarkDay(c, c.periods[0], s))
     c.students.forEach(st => { if (Math.random() < .35) { const v = [2, 1, 1, 0, -1, -2][Math.floor(Math.random() * 6)]; db.entries.push({id: uid(), classId: c.id, studentId: st.id, date: s, value: v, note: notes[Math.floor(Math.random() * notes.length)], at: Date.now()}); } });
   save(); render(); toast('Beispielklasse angelegt – du kannst sie unter „Klasse“ wieder löschen.');
 }
@@ -592,7 +622,9 @@ function dialog(html, onSubmit, extra = {}, after) {
   f.onsubmit = ev => {
     ev.preventDefault();
     if (!f.checkValidity()) { f.reportValidity(); return; }
-    d.close(); if (onSubmit(f) === false) d.showModal();
+    const r = onSubmit(f);
+    if (typeof r === 'string') { let er = f.querySelector('.err'); if (!er) { er = document.createElement('p'); er.className = 'err'; f.querySelector('.acts').before(er); } er.textContent = r; return; }
+    d.close();
   };
   f.querySelectorAll('[data-x]').forEach(b => b.onclick = () => { const k = b.dataset.x; d.close(); if (extra[k]) extra[k](); });
   if (after) after(d);
@@ -616,10 +648,10 @@ function toast(msg, act, label = 'Rückgängig', act2label, act2) {
 document.addEventListener('click', e => {
   const a = e.target.closest('[data-a]'); if (a) {
     const k = a.dataset.a;
-    if (k === 'home') go('#/'); else if (k === 'newclass') newClassDialog(); else if (k === 'demo') demo();
+    if (k === 'home') go(lastHome === 'klassen' ? '#/klassen' : '#/'); else if (k === 'newclass') newClassDialog(); else if (k === 'demo') demo();
     else if (k === 'backup') backup(); else if (k === 'restore') $('#fileIn').click();
   }
-  const o = e.target.closest('[data-open]'); if (o) { tmpDate = today(); overviewPeriod = null; showAll = false; go(`#/k/${o.dataset.open}/erfassen`); }
+  const o = e.target.closest('[data-open]'); if (o) { overviewPeriod = null; go(`#/k/${o.dataset.open}/uebersicht`); }
 });
 // Datum aktualisieren, wenn die App über Nacht offen bleibt
 let lastDay = today();

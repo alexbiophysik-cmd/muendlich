@@ -1,3 +1,4 @@
+// Mündlich – Notenhelfer · Copyright © 2026 Alexander Grill · SPDX-License-Identifier: EUPL-1.2
 // Offline-Cache. Bei Änderungen an der App die Versionsnummer erhöhen.
 const CACHE = 'muendlich-v6';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];

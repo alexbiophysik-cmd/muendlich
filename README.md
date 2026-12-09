@@ -10,3 +10,9 @@ mit Klassen, Bewertungszeiträumen, Kalender-Erinnerungen und Notenerfassung (1�
 2. Teilen → „Zum Home-Bildschirm“.
 
 Die App funktioniert danach auch offline. Regelmäßig über „Sicherung speichern“ ein Backup anlegen.
+
+## Lizenz
+Copyright © 2026 Alexander Grill
+
+Lizenziert unter der **European Union Public Licence (EUPL) v. 1.2** – siehe [LICENSE](LICENSE).
+SPDX-License-Identifier: EUPL-1.2
